@@ -1,0 +1,17 @@
+curl -N http://localhost:8000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"llama-3.2-3b-instruct","messages":[{"role":"user","content":"Tell me a short fun fact."}],"stream":true}'
+
+
+  {
+  "model": "llama-3.2-3b-instruct",
+  "messages": [
+    {
+      "role": "user",
+      "content": "In one sentence, explain what Redis does."
+    }
+  ],
+  "max_tokens": 100,
+  "temperature": 0.7,
+  "top_p": 0.9
+}

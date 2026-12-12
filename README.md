@@ -39,7 +39,7 @@ Then create the Python environment and start the API:
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 In a second terminal, with the same environment:
@@ -49,7 +49,16 @@ source .venv/bin/activate
 celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
 ```
 
-The API listens on port `8000`; interactive docs are at `/docs`. `docker compose up --build` also builds and runs API, worker, and Redis as containers. That option uses CPU inference in the container and may need substantial RAM. For Apple Silicon acceleration, run the Python API and worker directly on the host and use Compose only for Redis; install a Metal-enabled `llama-cpp-python` build as described by that project's installation guide.
+The API listens on port `8000`; the chat UI is at `/` and interactive docs are at `/docs`. Keep Redis running, then start the worker in its own terminal:
+
+```sh
+source .venv/bin/activate
+celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
+```
+
+The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat sessions are saved in the browser's local storage. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
+
+`docker compose up --build` also builds and runs API, worker, and Redis as containers. That option uses CPU inference in the container and may need substantial RAM. For Apple Silicon acceleration, run the Python API and worker directly on the host and use Compose only for Redis; install a Metal-enabled `llama-cpp-python` build as described by that project's installation guide.
 
 ## Configuration
 
@@ -63,6 +72,19 @@ Copy `.env.example` to `.env` and adjust as needed:
 
 Model paths are resolved at runtime from the environment. The project does not copy, modify, or upload model files.
 
+## Reduce chat latency on Apple Silicon
+
+The default `N_GPU_LAYERS=0` is CPU-only. On an Apple Silicon Mac, rebuild `llama-cpp-python` with its Metal backend, then set `N_GPU_LAYERS=-1` in `.env` to offload all supported layers:
+
+```sh
+source .venv/bin/activate
+CMAKE_ARGS="-DGGML_METAL=on" pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python
+```
+
+The upstream project documents this Metal build option in its [installation guide](https://github.com/abetlen/llama-cpp-python#metal). Restart both Uvicorn and the Celery worker after rebuilding and changing `.env`. Confirm the startup logs report Metal/GPU offload; `N_GPU_LAYERS=-1` cannot enable Metal if the package was built CPU-only.
+
+The first request in each process also pays the one-time cost to load the 6 GB BF16 model. The API and Celery worker are separate processes, so each loads its own model copy on first use. For shorter total responses, reduce `max_tokens` (for example, 32 for a short greeting); this lowers completion time but does not make the first token arrive sooner. If latency remains high, a smaller quantized GGUF such as Q4_K_M usually needs less memory bandwidth, with a quality tradeoff.
+
 ## API
 
 - `GET /health` — API, Redis, and model-file status.
@@ -71,6 +93,7 @@ Model paths are resolved at runtime from the environment. The project does not c
 - `POST /v1/completions` — OpenAI-compatible text completion.
 - `POST /v1/query` — simple prompt/answer query convenience route.
 - `POST /v1/jobs` — enqueue a chat job; returns a job ID immediately.
+- `GET /v1/jobs/{job_id}/events` — replay and stream queued job chunks from Redis Streams as SSE.
 - `GET /v1/jobs/{job_id}` — read live queue state and locally persisted JSON record.
 
 Example:

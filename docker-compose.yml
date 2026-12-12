@@ -19,7 +19,7 @@ services:
       MODEL_DIR: /models
       DATA_DIR: /data
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       - ${MODEL_DIR:-${HOME}/Downloads}:/models:ro
       - ./data:/data

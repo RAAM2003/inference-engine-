@@ -2,12 +2,19 @@ import json
 import os
 import tempfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
 from app.config import get_settings
+from redis import Redis
 
 _lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def _redis_client() -> Redis:
+    return Redis.from_url(get_settings().redis_url)
 
 
 def _path(job_id: str) -> Path:
@@ -15,6 +22,29 @@ def _path(job_id: str) -> Path:
     if not job_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in job_id):
         raise ValueError("Invalid job ID")
     return get_settings().jobs_dir / f"{job_id}.json"
+
+
+def event_path(job_id: str) -> Path:
+    return _path(job_id).with_suffix(".jsonl")
+
+
+def append_event(job_id: str, event: dict) -> None:
+    path = event_path(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # One Celery task owns each job log; newline-delimited records are safe to tail while writing.
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+        handle.flush()
+
+
+def emit_event(job_id: str, event: dict) -> None:
+    """Keep a durable JSONL journal and publish immediately to the Redis event stream."""
+    append_event(job_id, event)
+    key = f"inference:events:{job_id}"
+    with _redis_client().pipeline(transaction=False) as pipe:
+        pipe.xadd(key, {"payload": json.dumps(event, ensure_ascii=False, separators=(",", ":"))}, maxlen=10000, approximate=True)
+        pipe.expire(key, 86400)
+        pipe.execute()
 
 
 def save_job(job_id: str, **fields) -> dict:

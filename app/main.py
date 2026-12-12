@@ -1,9 +1,10 @@
 import json
+from pathlib import Path
 from uuid import uuid4
 
 from celery.result import AsyncResult
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from redis import Redis
 from starlette.concurrency import run_in_threadpool
@@ -16,6 +17,12 @@ from app.storage import read_job, save_job
 from app.tasks import run_chat
 
 app = FastAPI(title="Local Inference Engine", version="0.1.0")
+
+
+@app.get("/", response_class=HTMLResponse)
+def chat_ui():
+    page = Path(__file__).parent / "static" / "chat.html"
+    return HTMLResponse(page.read_text(encoding="utf-8"))
 
 
 class ChatRequest(BaseModel):
@@ -41,6 +48,9 @@ class QueryRequest(BaseModel):
     system: str = "You are a helpful assistant."
     max_tokens: int | None = Field(default=None, ge=1, le=32768)
     temperature: float | None = Field(default=None, ge=0, le=2)
+
+
+
 
 
 def _options(request) -> dict:
@@ -137,6 +147,43 @@ def submit_job(request: ChatRequest):
     save_job(job_id, status="queued", model=request.model, request={"messages": request.messages, "options": _options(request)})
     run_chat.apply_async(args=[request.model, request.messages, _options(request)], task_id=job_id)
     return {"id": job_id, "object": "inference.job", "status": "queued", "status_url": f"/v1/jobs/{job_id}"}
+
+
+@app.get("/v1/jobs/{job_id}/events")
+def stream_job_events(job_id: str, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
+    try:
+        record = read_job(job_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if record is None:
+        raise HTTPException(404, "Job not found")
+
+    def events():
+        client = Redis.from_url(get_settings().redis_url, decode_responses=True)
+        key = f"inference:events:{job_id}"
+        last_id = last_event_id or "0-0"
+        while True:
+            batches = client.xread({key: last_id}, count=64, block=1000)
+            if not batches:
+                yield ": keep-alive\n\n"
+                current = read_job(job_id)
+                if current and current.get("status") in {"completed", "failed"}:
+                    yield "data: [DONE]\n\n"
+                    return
+                continue
+            for _, entries in batches:
+                for event_id, fields in entries:
+                    last_id = event_id
+                    event = json.loads(fields["payload"])
+                    if event["type"] == "chunk":
+                        yield f"id: {event_id}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
+                    elif event["type"] == "error":
+                        yield f"id: {event_id}\nevent: error\ndata: {json.dumps({'error': event['data']}, ensure_ascii=False)}\n\n"
+                    elif event["type"] == "done":
+                        yield f"id: {event_id}\ndata: [DONE]\n\n"
+                        return
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/v1/jobs/{job_id}")

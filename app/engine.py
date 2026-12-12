@@ -28,13 +28,14 @@ def _llm(model_id: str) -> Llama:
 def chat(model_id: str, messages: list[dict], **options) -> dict:
     settings = get_settings()
     llm = _llm(model_id)
-    return llm.create_chat_completion(
-        messages=messages,
-        max_tokens=options.get("max_tokens", settings.max_tokens),
-        temperature=options.get("temperature", 0.7),
-        top_p=options.get("top_p", 0.95),
-        stream=False,
-    )
+    with _inference_lock:
+        return llm.create_chat_completion(
+            messages=messages,
+            max_tokens=options.get("max_tokens", settings.max_tokens),
+            temperature=options.get("temperature", 0.7),
+            top_p=options.get("top_p", 0.95),
+            stream=False,
+        )
 
 
 def stream_chat(model_id: str, messages: list[dict], **options):
@@ -55,10 +56,11 @@ def stream_chat(model_id: str, messages: list[dict], **options):
 def completion(model_id: str, prompt: str, **options) -> dict:
     settings = get_settings()
     llm = _llm(model_id)
-    return llm.create_completion(
-        prompt=prompt,
-        max_tokens=options.get("max_tokens", settings.max_tokens),
-        temperature=options.get("temperature", 0.7),
-        top_p=options.get("top_p", 0.95),
-        stream=False,
-    )
+    with _inference_lock:
+        return llm.create_completion(
+            prompt=prompt,
+            max_tokens=options.get("max_tokens", settings.max_tokens),
+            temperature=options.get("temperature", 0.7),
+            top_p=options.get("top_p", 0.95),
+            stream=False,
+        )

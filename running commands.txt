@@ -1,0 +1,8 @@
+source .venv/bin/activate
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+source .venv/bin/activate
+celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=4
+
+
+source .venv/bin/activate
+CMAKE_ARGS="-DGGML_METAL=on" pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python
