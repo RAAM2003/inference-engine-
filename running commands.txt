@@ -6,3 +6,9 @@ celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=4
 
 source .venv/bin/activate
 CMAKE_ARGS="-DGGML_METAL=on" pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python
+
+worker command the above is not refer below : 
+
+cd inference-engine-
+source .venv/bin/activate
+celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q celery,mail
