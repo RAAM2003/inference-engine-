@@ -1,0 +1,48 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      MODEL_DIR: /models
+      DATA_DIR: /data
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - ${MODEL_DIR:-${HOME}/Downloads}:/models:ro
+      - ./data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      MODEL_DIR: /models
+      DATA_DIR: /data
+    volumes:
+      - ${MODEL_DIR:-${HOME}/Downloads}:/models:ro
+      - ./data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redis_data:
