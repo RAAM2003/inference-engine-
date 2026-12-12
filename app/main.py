@@ -1,28 +1,242 @@
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
 from celery.result import AsyncResult
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from redis import Redis
 from starlette.concurrency import run_in_threadpool
 
 from app.celery_app import celery_app
+from app import auth_store
 from app.config import get_settings
 from app.engine import chat, completion, stream_chat
 from app.models import registry, require_chat_model
-from app.storage import read_job, save_job
+from app.storage import (
+    append_session_user,
+    build_session_context,
+    create_session,
+    get_session,
+    list_sessions,
+    read_job,
+    save_job,
+    append_session_assistant,
+    adopt_legacy_data,
+)
 from app.tasks import run_chat
 
 app = FastAPI(title="Local Inference Engine", version="0.1.0")
+SESSION_COOKIE = "jg_session"
+PUBLIC_ROUTES = {
+    ("GET", "/"),
+    ("GET", "/favicon.ico"),
+    ("GET", "/auth/me"),
+    ("POST", "/auth/login"),
+    ("POST", "/auth/signup"),
+    ("POST", "/auth/logout"),
+    ("GET", "/auth/google/config"),
+    ("POST", "/auth/google"),
+}
+
+
+@app.middleware("http")
+async def authentication_and_security(request: Request, call_next):
+    settings = get_settings()
+    origin = request.headers.get("origin")
+    if origin and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        allowed_origins = {item.strip().rstrip("/") for item in settings.allowed_origins.split(",") if item.strip()}
+        if origin.rstrip("/") not in allowed_origins:
+            return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
+
+    if (request.method, request.url.path) not in PUBLIC_ROUTES:
+        user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
+        if user is None:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+        request.state.user = user
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=settings.session_ttl_seconds,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite="strict",
+        path="/",
+    )
+
+
+def _email(value: str) -> str:
+    normalized = value.strip().lower()
+    if len(normalized) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized):
+        raise HTTPException(422, "Enter a valid email address")
+    return normalized
+
+
+def _check_password_policy(password: str) -> None:
+    if len(password) < 12 or len(password) > 128 or not password.strip():
+        raise HTTPException(422, "Password must be 12 to 128 characters long")
+
+
+class SignupRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    display_name: str = Field(min_length=1, max_length=60)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=20, max_length=8192)
+
+
+class ProfileRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=60)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=1, max_length=128)
 
 
 @app.get("/", response_class=HTMLResponse)
 def chat_ui():
     page = Path(__file__).parent / "static" / "chat.html"
     return HTMLResponse(page.read_text(encoding="utf-8"))
+
+
+@app.post("/auth/signup", status_code=201)
+def signup(payload: SignupRequest, request: Request, response: Response):
+    settings = get_settings()
+    if not settings.allow_signup:
+        raise HTTPException(403, "New account registration is disabled")
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = auth_store.consume_rate_limit(f"signup:{client_ip}", 8, 3600)
+    if not allowed:
+        raise HTTPException(429, f"Too many signup attempts. Try again in {retry_after} seconds.")
+    email = _email(payload.email)
+    display_name = payload.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "Display name cannot be blank")
+    _check_password_policy(payload.password)
+    try:
+        user, first_account = auth_store.create_account(email, display_name, payload.password)
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if first_account:
+        adopt_legacy_data(user["id"])
+    _set_session_cookie(response, auth_store.issue_session(user["id"]))
+    return {"authenticated": True, "user": user}
+
+
+@app.get("/auth/google/config")
+def google_signin_config():
+    settings = get_settings()
+    if not settings.google_client_id:
+        return {"enabled": False}
+    return {"enabled": True, "client_id": settings.google_client_id, "nonce": auth_store.issue_google_nonce()}
+
+
+@app.post("/auth/google")
+def google_signin(payload: GoogleLoginRequest, request: Request, response: Response):
+    settings = get_settings()
+    if not settings.google_client_id:
+        raise HTTPException(503, "Google sign-in is not configured")
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = auth_store.consume_rate_limit(f"google-login:{client_ip}", 12, 900)
+    if not allowed:
+        raise HTTPException(429, f"Too many sign-in attempts. Try again in {retry_after} seconds.")
+    try:
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2 import id_token
+        claims = id_token.verify_oauth2_token(payload.credential, GoogleRequest(), settings.google_client_id)
+    except Exception as exc:
+        raise HTTPException(401, "Google credential could not be verified") from exc
+    email = claims.get("email", "").strip().lower()
+    nonce = claims.get("nonce", "")
+    valid_email = bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
+    if (claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}
+            or not claims.get("sub") or not claims.get("email_verified") or not valid_email
+            or not auth_store.consume_google_nonce(nonce)):
+        raise HTTPException(401, "Google credential is invalid or expired; try again")
+    try:
+        user, first_account = auth_store.create_or_get_google_account(
+            email, claims.get("name", "")[:60], claims["sub"], settings.allow_signup
+        )
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if first_account:
+        adopt_legacy_data(user["id"])
+    _set_session_cookie(response, auth_store.issue_session(user["id"]))
+    return {"authenticated": True, "user": user}
+
+
+@app.post("/auth/login")
+def login(payload: LoginRequest, request: Request, response: Response):
+    email = _email(payload.email)
+    client_ip = request.client.host if request.client else "unknown"
+    ip_allowed, ip_retry = auth_store.consume_rate_limit(f"login-ip:{client_ip}", 12, 900)
+    email_allowed, email_retry = auth_store.consume_rate_limit(f"login-email:{email}", 6, 900)
+    if not ip_allowed or not email_allowed:
+        raise HTTPException(429, f"Too many sign-in attempts. Try again in {max(ip_retry, email_retry)} seconds.")
+    user = auth_store.verify_credentials(email, payload.password)
+    if user is None:
+        raise HTTPException(401, "Email or password is incorrect")
+    _set_session_cookie(response, auth_store.issue_session(user["id"]))
+    return {"authenticated": True, "user": user}
+
+
+@app.get("/auth/me")
+def current_user(request: Request):
+    user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        return {"authenticated": False, "user": None, "signup_enabled": get_settings().allow_signup}
+    return {"authenticated": True, "user": user, "signup_enabled": get_settings().allow_signup}
+
+
+@app.post("/auth/logout")
+def logout(request: Request, response: Response):
+    auth_store.revoke_session(request.cookies.get(SESSION_COOKIE))
+    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=get_settings().session_cookie_secure, samesite="strict")
+    return {"authenticated": False}
+
+
+@app.patch("/auth/me")
+def update_current_user(payload: ProfileRequest, request: Request):
+    display_name = payload.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "Display name cannot be blank")
+    user = auth_store.update_profile(request.state.user["id"], display_name)
+    if user is None:
+        raise HTTPException(401, "Authentication required")
+    return {"authenticated": True, "user": user}
+
+
+@app.post("/auth/password")
+def change_password(payload: PasswordChangeRequest, request: Request, response: Response):
+    _check_password_policy(payload.new_password)
+    user_id = request.state.user["id"]
+    if not auth_store.change_password(user_id, payload.current_password, payload.new_password):
+        raise HTTPException(400, "Current password is incorrect")
+    _set_session_cookie(response, auth_store.issue_session(user_id))
+    return {"changed": True}
 
 
 class ChatRequest(BaseModel):
@@ -32,6 +246,7 @@ class ChatRequest(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, gt=0, le=1)
     stream: bool = False
+    session_id: str | None = None
 
 
 class CompletionRequest(BaseModel):
@@ -54,13 +269,62 @@ class QueryRequest(BaseModel):
 
 
 def _options(request) -> dict:
-    return request.model_dump(exclude={"model", "messages", "prompt", "query", "system", "stream"}, exclude_none=True)
+    return request.model_dump(exclude={"model", "messages", "prompt", "query", "system", "stream", "session_id"}, exclude_none=True)
 
 
-def _sse_chat(request: ChatRequest):
+def _messages_with_continuity(messages: list[dict]) -> list[dict]:
+    if len(messages) < 2:
+        return messages
+    instruction = (
+        "This request contains earlier turns from this same conversation. They are real chat history. "
+        "If asked what was discussed, answer from those earlier messages. Do not say this is the beginning "
+        "or that nothing happened when prior turns are included."
+    )
+    earlier = messages[:-1][-8:]
+    recap = "\n".join(
+        f"{message.get('role', 'unknown')}: {str(message.get('content', ''))[:400]}"
+        for message in earlier
+        if message.get("role") in {"user", "assistant"}
+    )
+    if recap:
+        instruction += "\n\nRecent prior turns from the transcript:\n" + recap
+    normalized = [dict(message) for message in messages]
+    if normalized[0].get("role") == "system":
+        existing = normalized[0].get("content", "")
+        normalized[0]["content"] = f"{instruction}\n\n{existing}" if existing else instruction
+    else:
+        normalized.insert(0, {"role": "system", "content": instruction})
+    return normalized
+
+
+def _request_context(request: ChatRequest, owner_user_id: str) -> tuple[list[dict], str | None]:
+    if request.session_id:
+        try:
+            session = get_session(request.session_id, owner_user_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if session is None:
+            raise HTTPException(404, "Chat session not found")
+        latest = request.messages[-1]
+        if latest.get("role") != "user" or not isinstance(latest.get("content"), str):
+            raise HTTPException(422, "Session requests must end with a user message containing text")
+        user_text = latest["content"]
+        session = append_session_user(request.session_id, {"content": user_text}, owner_user_id)
+        return build_session_context(session, user_text), user_text
+    return _messages_with_continuity(request.messages), None
+
+
+def _sse_chat(request: ChatRequest, messages: list[dict], user_text: str | None, owner_user_id: str):
+    response_text = []
     try:
-        for chunk in stream_chat(request.model, request.messages, **_options(request)):
+        for chunk in stream_chat(request.model, messages, **_options(request)):
+            choice = (chunk.get("choices") or [{}])[0]
+            delta_text = (choice.get("delta") or {}).get("content")
+            if isinstance(delta_text, str):
+                response_text.append(delta_text)
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        if request.session_id and user_text is not None:
+            append_session_assistant(request.session_id, user_text, "".join(response_text), str(uuid4()), request.model, owner_user_id)
         yield "data: [DONE]\n\n"
     except Exception as exc:
         error = {"error": {"message": str(exc), "type": type(exc).__name__}}
@@ -97,16 +361,49 @@ def list_models():
     return {"object": "list", "data": registry()}
 
 
-@app.post("/v1/chat/completions")
-async def chat_completions(request: ChatRequest):
-    if request.stream:
-        try:
-            require_chat_model(request.model)
-        except (ValueError, FileNotFoundError, NotImplementedError) as exc:
-            raise _http_error(exc) from exc
-        return StreamingResponse(_sse_chat(request), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+@app.post("/v1/sessions", status_code=201)
+def new_session(request: Request):
+    session = create_session(request.state.user["id"])
+    return {key: session[key] for key in ("id", "title", "created_at", "updated_at", "messages", "episodes")}
+
+
+@app.get("/v1/sessions")
+def sessions(request: Request):
+    return {"object": "list", "data": list_sessions(request.state.user["id"])}
+
+
+@app.get("/v1/sessions/{session_id}")
+def session_detail(session_id: str, request: Request):
     try:
-        return await run_in_threadpool(chat, request.model, request.messages, **_options(request))
+        session = get_session(session_id, request.state.user["id"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if session is None:
+        raise HTTPException(404, "Chat session not found")
+    return session
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: ChatRequest, http_request: Request):
+    try:
+        require_chat_model(request.model)
+    except (ValueError, FileNotFoundError, NotImplementedError) as exc:
+        raise _http_error(exc) from exc
+    try:
+        owner_user_id = http_request.state.user["id"]
+        messages, user_text = _request_context(request, owner_user_id)
+    except HTTPException:
+        raise
+    except (ValueError, FileNotFoundError) as exc:
+        raise _http_error(exc) from exc
+    if request.stream:
+        return StreamingResponse(_sse_chat(request, messages, user_text, owner_user_id), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    try:
+        result = await run_in_threadpool(chat, request.model, messages, **_options(request))
+        if request.session_id and user_text is not None:
+            assistant_text = result["choices"][0]["message"]["content"]
+            append_session_assistant(request.session_id, user_text, assistant_text, str(uuid4()), request.model, owner_user_id)
+        return result
     except (ValueError, FileNotFoundError, NotImplementedError) as exc:
         raise _http_error(exc) from exc
     except Exception as exc:
@@ -143,19 +440,28 @@ def submit_job(request: ChatRequest):
         require_chat_model(request.model)
     except (ValueError, FileNotFoundError, NotImplementedError) as exc:
         raise _http_error(exc) from exc
+    try:
+        owner_user_id = request.state.user["id"]
+        messages, user_text = _request_context(request, owner_user_id)
+    except HTTPException:
+        raise
+    except (ValueError, FileNotFoundError) as exc:
+        raise _http_error(exc) from exc
+    session_id = request.session_id
+
     job_id = str(uuid4())
-    save_job(job_id, status="queued", model=request.model, request={"messages": request.messages, "options": _options(request)})
-    run_chat.apply_async(args=[request.model, request.messages, _options(request)], task_id=job_id)
-    return {"id": job_id, "object": "inference.job", "status": "queued", "status_url": f"/v1/jobs/{job_id}"}
+    save_job(job_id, status="queued", model=request.model, session_id=session_id, owner_user_id=owner_user_id, request={"messages": request.messages, "options": _options(request)})
+    run_chat.apply_async(args=[request.model, messages, _options(request), session_id, user_text, owner_user_id], task_id=job_id)
+    return {"id": job_id, "object": "inference.job", "status": "queued", "session_id": session_id, "status_url": f"/v1/jobs/{job_id}"}
 
 
 @app.get("/v1/jobs/{job_id}/events")
-def stream_job_events(job_id: str, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
+def stream_job_events(job_id: str, request: Request, last_event_id: str | None = Header(default=None, alias="Last-Event-ID")):
     try:
         record = read_job(job_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if record is None:
+    if record is None or record.get("owner_user_id") != request.state.user["id"]:
         raise HTTPException(404, "Job not found")
 
     def events():
@@ -187,9 +493,9 @@ def stream_job_events(job_id: str, last_event_id: str | None = Header(default=No
 
 
 @app.get("/v1/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(job_id: str, request: Request):
     record = read_job(job_id)
-    if record is None:
+    if record is None or record.get("owner_user_id") != request.state.user["id"]:
         raise HTTPException(404, "Job not found")
     result = AsyncResult(job_id, app=celery_app)
     # Celery is authoritative while active; the JSON record remains readable after result expiry.

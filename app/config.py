@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     n_gpu_layers: int = 0
     api_port: int = 8000
     max_tokens: int = 1024
+    allow_signup: bool = True
+    session_ttl_seconds: int = 604800
+    session_cookie_secure: bool = False
+    allowed_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+    google_client_id: str = ""
 
     @property
     def jobs_dir(self) -> Path:

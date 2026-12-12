@@ -2,11 +2,11 @@ from app.celery_app import celery_app
 from datetime import datetime, timezone
 
 from app.engine import stream_chat
-from app.storage import emit_event, save_job
+from app.storage import append_session_assistant, emit_event, save_job
 
 
 @celery_app.task(bind=True, name="inference.chat")
-def run_chat(self, model: str, messages: list[dict], options: dict | None = None) -> dict:
+def run_chat(self, model: str, messages: list[dict], options: dict | None = None, session_id: str | None = None, user_text: str | None = None, owner_user_id: str | None = None) -> dict:
     job_id = self.request.id
     save_job(job_id, status="running", model=model)
     try:
@@ -30,6 +30,8 @@ def run_chat(self, model: str, messages: list[dict], options: dict | None = None
             "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(content)}, "finish_reason": finish_reason}],
         }
+        if session_id and user_text is not None:
+            append_session_assistant(session_id, user_text, "".join(content), job_id, model, owner_user_id)
         emit_event(job_id, {"type": "done"})
         save_job(job_id, status="completed", model=model, result=result)
         return result

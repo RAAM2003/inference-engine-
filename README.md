@@ -49,14 +49,14 @@ source .venv/bin/activate
 celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
 ```
 
-The API listens on port `8000`; the chat UI is at `/` and interactive docs are at `/docs`. Keep Redis running, then start the worker in its own terminal:
+The API listens on port `8000`; the chat UI is at `/` and interactive docs are at `/docs`. The UI has searchable chat history, account signup/sign-in, password changes, and a white alpine theme. Account sessions are server-validated; chat sessions and jobs are owned by a user ID. Keep Redis running, then start the worker in its own terminal:
 
 ```sh
 source .venv/bin/activate
 celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
 ```
 
-The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat sessions are saved in the browser's local storage. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
+The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat session transcripts and episodic memories are saved as JSON under `data/sessions/`. Each session is isolated; requests include recent verbatim turns plus recent and keyword-relevant episode notes, while the full transcript remains archived. The finite model context prevents sending an unlimited transcript verbatim on every request. Both `POST /v1/chat/completions` and `POST /v1/jobs` accept an optional `session_id` to use this persistent memory. Without a session ID, callers must send their prior messages in `messages`; the API adds a continuity instruction when earlier turns are present. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
 
 `docker compose up --build` also builds and runs API, worker, and Redis as containers. That option uses CPU inference in the container and may need substantial RAM. For Apple Silicon acceleration, run the Python API and worker directly on the host and use Compose only for Redis; install a Metal-enabled `llama-cpp-python` build as described by that project's installation guide.
 
@@ -69,6 +69,10 @@ Copy `.env.example` to `.env` and adjust as needed:
 - `DATA_DIR`: local JSON job records; defaults to `./data`.
 - `REDIS_URL`: broker and result backend; defaults to local Redis on port 6379.
 - `N_CTX`, `N_THREADS`, `N_GPU_LAYERS`: llama.cpp resource controls. Keep `N_GPU_LAYERS=0` for CPU-only setup.
+- `ALLOW_SIGNUP`: allow account creation; set to `false` after creating the intended accounts if registration should be closed.
+- `SESSION_TTL_SECONDS`: server-side login session lifetime (default seven days).
+- `SESSION_COOKIE_SECURE`: set `true` when serving through HTTPS; leave `false` for local HTTP on localhost.
+- `ALLOWED_ORIGINS`: comma-separated exact origins allowed to make state-changing requests.
 
 Model paths are resolved at runtime from the environment. The project does not copy, modify, or upload model files.
 
@@ -87,9 +91,14 @@ The first request in each process also pays the one-time cost to load the 6 GB B
 
 ## API
 
+Full endpoint schemas, SSE event formats, session behavior, examples, and error codes are documented in [docs/API.md](docs/API.md).
+
 - `GET /health` — API, Redis, and model-file status.
 - `GET /v1/models` — available and recognized model entries.
-- `POST /v1/chat/completions` — OpenAI-compatible chat completion (text model only).
+- `POST /v1/sessions` — create an isolated persistent chat session.
+- `GET /v1/sessions` — list saved sessions.
+- `GET /v1/sessions/{session_id}` — retrieve a session transcript and episode memory.
+- `POST /v1/chat/completions` — OpenAI-compatible chat completion (text model only; accepts `session_id` for persistent session memory).
 - `POST /v1/completions` — OpenAI-compatible text completion.
 - `POST /v1/query` — simple prompt/answer query convenience route.
 - `POST /v1/jobs` — enqueue a chat job; returns a job ID immediately.
@@ -106,6 +115,17 @@ curl http://localhost:8000/v1/chat/completions \
 
 Queue a job with the same `model` and `messages` fields at `/v1/jobs`, then poll the returned `id` at `/v1/jobs/{id}`. Records are written atomically as JSON in `data/jobs/`. JSON is used for inspectability and broad tool support; a compact TOON export can be added later without changing the API or queue contract.
 
+For API callers that want persistent memory, create a session once and reuse its returned ID on every turn:
+
+```sh
+curl -X POST http://localhost:8000/v1/sessions
+curl http://localhost:8000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"llama-3.2-3b-instruct","session_id":"SESSION_ID","messages":[{"role":"user","content":"What did we discuss earlier?"}]}'
+```
+
+Replace `SESSION_ID` with the `id` from the first response. A session request only needs the latest user message; the server loads its transcript and episodic memory.
+
 ## Scaling
 
-Run one worker per available model-serving memory budget. Celery can distribute jobs across workers when they share the same Redis broker and model storage. For horizontal scaling across hosts, set the same `REDIS_URL`, `MODEL_DIR` (shared read-only storage), and `DATA_DIR` (shared writable storage, or replace the JSON store with object storage/database) on each host. The included JSON store is suitable for a single host or a shared filesystem with atomic rename semantics; it is not a distributed database. Increase API replicas independently from inference workers. Add authentication, rate limits, and TLS before exposing this service beyond a trusted network.
+Run one worker per available model-serving memory budget. Celery can distribute jobs across workers when they share the same Redis broker and model storage. For horizontal scaling across hosts, set the same `REDIS_URL`, `MODEL_DIR` (shared read-only storage), and `DATA_DIR` (shared writable storage, or replace the JSON store with object storage/database) on each host. The included JSON store is suitable for a single host or a shared filesystem with atomic rename semantics; it is not a distributed database. Increase API replicas independently from inference workers. The service has password authentication, rate limits, origin checks, per-user ownership, and HttpOnly session cookies, but does not include email verification, password-reset email, MFA, or account recovery. Keep it on loopback by default; add TLS and an email-verification/recovery flow before internet-facing deployment.

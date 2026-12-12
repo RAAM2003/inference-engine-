@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
+import re
 
 from app.config import get_settings
 from redis import Redis
@@ -22,6 +24,162 @@ def _path(job_id: str) -> Path:
     if not job_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in job_id):
         raise ValueError("Invalid job ID")
     return get_settings().jobs_dir / f"{job_id}.json"
+
+
+def _session_path(session_id: str) -> Path:
+    if not session_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for char in session_id):
+        raise ValueError("Invalid session ID")
+    return get_settings().data_dir / "sessions" / f"{session_id}.json"
+
+
+def _write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def create_session(owner_user_id: str, title: str = "New chat") -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    session = {"id": uuid4().hex, "owner_user_id": owner_user_id, "title": title, "created_at": now, "updated_at": now, "messages": [], "episodes": []}
+    path = _session_path(session["id"])
+    with _lock:
+        _write_json(path, session)
+    return session
+
+
+def get_session(session_id: str, owner_user_id: str | None = None) -> dict | None:
+    path = _session_path(session_id)
+    try:
+        session = json.loads(path.read_text(encoding="utf-8"))
+        if owner_user_id is not None and session.get("owner_user_id") != owner_user_id:
+            return None
+        return session
+    except FileNotFoundError:
+        return None
+
+
+def save_session(session: dict) -> dict:
+    session = {**session, "updated_at": datetime.now(timezone.utc).isoformat()}
+    path = _session_path(session["id"])
+    with _lock:
+        _write_json(path, session)
+    return session
+
+
+def list_sessions(owner_user_id: str) -> list[dict]:
+    directory = get_settings().data_dir / "sessions"
+    if not directory.exists():
+        return []
+    sessions = []
+    for path in directory.glob("*.json"):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if value.get("owner_user_id") != owner_user_id:
+                continue
+            sessions.append({key: value[key] for key in ("id", "title", "created_at", "updated_at") if key in value} | {"message_count": len(value.get("messages", [])), "episode_count": len(value.get("episodes", []))})
+        except (OSError, ValueError, KeyError):
+            continue
+    return sorted(sessions, key=lambda item: item.get("updated_at", ""), reverse=True)
+
+
+def append_session_user(session_id: str, message: dict, owner_user_id: str | None = None) -> dict:
+    session = get_session(session_id, owner_user_id)
+    if session is None:
+        raise FileNotFoundError(f"Session '{session_id}' was not found")
+    session["messages"].append({"role": "user", "content": message["content"]})
+    if session.get("title") == "New chat":
+        session["title"] = str(message["content"])[:48]
+    return save_session(session)
+
+
+def append_session_assistant(session_id: str, user_text: str, assistant_text: str, job_id: str, model: str, owner_user_id: str | None = None) -> dict:
+    session = get_session(session_id, owner_user_id)
+    if session is None:
+        raise FileNotFoundError(f"Session '{session_id}' was not found")
+    session["messages"].append({"role": "assistant", "content": assistant_text})
+    words = re.findall(r"[\w'-]{3,}", f"{user_text} {assistant_text}".lower())
+    session.setdefault("episodes", []).append({
+        "id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "model": model,
+        "user": user_text,
+        "assistant": assistant_text,
+        "keywords": sorted(set(words))[:80],
+    })
+    return save_session(session)
+
+
+def adopt_legacy_data(owner_user_id: str) -> None:
+    """Assign pre-auth local records to the first account created on this installation."""
+    settings = get_settings()
+    for directory in (settings.data_dir / "sessions", settings.jobs_dir):
+        if not directory.exists():
+            continue
+        for path in directory.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if "owner_user_id" not in record:
+                    record["owner_user_id"] = owner_user_id
+                    with _lock:
+                        _write_json(path, record)
+            except (OSError, ValueError):
+                continue
+
+
+def build_session_context(session: dict, current_query: str) -> list[dict]:
+    """Keep recent verbatim turns and retrieve older session-specific episode notes."""
+    episodes = session.get("episodes", [])
+    query_words = set(re.findall(r"[\w'-]{3,}", current_query.lower()))
+    scored = []
+    for index, episode in enumerate(episodes):
+        overlap = len(query_words.intersection(episode.get("keywords", [])))
+        scored.append((overlap, index, episode))
+    recent = [episode for _, _, episode in scored[-2:]]
+    relevant = [episode for score, _, episode in sorted(scored, key=lambda item: (item[0], item[1]), reverse=True) if score > 0][:3]
+    selected = {episode["id"]: episode for episode in recent + relevant}
+    memory = "\n".join(
+        f"- [{episode.get('created_at', '')[:10]}] User: {episode.get('user', '')[:280]} Assistant: {episode.get('assistant', '')[:280]}"
+        for episode in selected.values()
+    )
+    system = (
+        "You are continuing this exact chat. The prior user and assistant messages below are real conversation history. "
+        "Use them when answering questions about what happened. Never claim this is the beginning or that nothing was discussed when earlier turns are present. "
+        "Use only this chat's episodic memory; do not transfer memory from another chat."
+    )
+    if memory:
+        system += "\n\nRelevant earlier episodes from this chat:\n" + memory
+
+    messages = session.get("messages", [])
+    recap = "\n".join(
+        f"{message.get('role', 'unknown')}: {str(message.get('content', ''))[:350]}"
+        for message in messages[-9:-1]
+        if message.get("role") in {"user", "assistant"}
+    )
+    if recap:
+        system += "\n\nRecent transcript recap (actual prior turns):\n" + recap
+    budget_chars = max(2000, (get_settings().n_ctx - 1500) * 2)
+    recent_messages = []
+    used = 0
+    for message in reversed(messages):
+        text = str(message.get("content", ""))
+        cost = len(text) + 16
+        if recent_messages and used + cost > budget_chars:
+            break
+        if cost > budget_chars:
+            text = text[-budget_chars:]
+            message = {"role": message.get("role", "user"), "content": text}
+            cost = len(text)
+        recent_messages.append(message)
+        used += cost
+    return [{"role": "system", "content": system}, *reversed(recent_messages)]
 
 
 def event_path(job_id: str) -> Path:
