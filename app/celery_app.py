@@ -7,7 +7,7 @@ celery_app = Celery(
     "inference_engine",
     broker=settings.redis_url,
     backend=settings.redis_url,
-    include=["app.tasks"],
+    include=["app.tasks", "app.mail_tasks"],
 )
 celery_app.conf.update(
     task_serializer="json",
@@ -17,4 +17,5 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     result_expires=86400,
+    task_routes={"accounts.send_email": {"queue": "mail"}},
 )

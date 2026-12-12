@@ -62,6 +62,7 @@ def _locked_db(write: bool = True):
 
 def _public_user(user: dict) -> dict:
     result = {key: user[key] for key in ("id", "email", "display_name", "created_at") if key in user}
+    result["email_verified"] = bool(user.get("email_verified", True))
     methods = []
     if user.get("password_hash"):
         methods.append("password")
@@ -76,6 +77,13 @@ def account_count() -> int:
         return len(db["users"])
 
 
+def user_by_email(email: str) -> dict | None:
+    normalized = email.strip().lower()
+    with _locked_db(write=False) as db:
+        user = next((entry for entry in db["users"].values() if entry["email"] == normalized), None)
+        return _public_user(user) if user else None
+
+
 def create_account(email: str, display_name: str, password: str) -> tuple[dict, bool]:
     password_hash = _hasher.hash(password)
     with _locked_db() as db:
@@ -87,6 +95,8 @@ def create_account(email: str, display_name: str, password: str) -> tuple[dict, 
             "email": email,
             "display_name": display_name,
             "password_hash": password_hash,
+            "email_verified": False,
+            "legacy_owner_candidate": len(db["users"]) == 0,
             "created_at": now,
             "password_updated_at": now,
         }
@@ -110,10 +120,7 @@ def create_or_get_google_account(email: str, display_name: str, google_sub: str,
         if user:
             if user.get("google_sub") and user["google_sub"] != google_sub:
                 raise FileExistsError("A different Google account is already linked to this email")
-            user["google_sub"] = google_sub
-            if display_name and not user.get("display_name"):
-                user["display_name"] = display_name[:60]
-            return _public_user(user), False
+            raise FileExistsError("An account already uses this email. Sign in using the method already connected to that account.")
 
         if not allow_create:
             raise PermissionError("New account registration is disabled")
@@ -124,11 +131,79 @@ def create_or_get_google_account(email: str, display_name: str, google_sub: str,
             "display_name": display_name[:60] or email.split("@", 1)[0],
             "password_hash": None,
             "google_sub": google_sub,
+            "email_verified": True,
             "created_at": now,
             "password_updated_at": None,
         }
         db["users"][user["id"]] = user
         return _public_user(user), len(db["users"]) == 1
+
+
+def issue_action_token(user_id: str, purpose: str, ttl_seconds: int = 1800) -> str:
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _locked_db() as db:
+        db.setdefault("action_tokens", {})
+        db["action_tokens"] = {key: value for key, value in db["action_tokens"].items() if value["expires_at"] > now}
+        db["action_tokens"] = {
+            key: value for key, value in db["action_tokens"].items()
+            if value["user_id"] != user_id or value["purpose"] != purpose
+        }
+        db["action_tokens"][digest] = {"user_id": user_id, "purpose": purpose, "expires_at": now + ttl_seconds}
+    return token
+
+
+def verify_email_token(token: str) -> tuple[dict, bool] | None:
+    if not token or len(token) > 256:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _locked_db() as db:
+        record = db.setdefault("action_tokens", {}).pop(digest, None)
+        if not record or record["purpose"] != "verify_email" or record["expires_at"] <= now:
+            return None
+        user = db["users"].get(record["user_id"])
+        if not user:
+            return None
+        user["email_verified"] = True
+        was_first = bool(user.pop("legacy_owner_candidate", False)) and len(db["users"]) == 1
+        return _public_user(user), was_first
+
+
+def user_needing_verification(email: str) -> dict | None:
+    with _locked_db(write=False) as db:
+        user = next((entry for entry in db["users"].values() if entry["email"] == email), None)
+        if not user or user.get("email_verified", True):
+            return None
+        return _public_user(user)
+
+
+def user_for_password_reset(email: str) -> dict | None:
+    with _locked_db(write=False) as db:
+        user = next((entry for entry in db["users"].values() if entry["email"] == email), None)
+        if not user or not user.get("password_hash") or not user.get("email_verified", True):
+            return None
+        return _public_user(user)
+
+
+def reset_password(token: str, new_password: str) -> bool:
+    if not token or len(token) > 256:
+        return False
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _locked_db() as db:
+        record = db.setdefault("action_tokens", {}).pop(digest, None)
+        if not record or record["purpose"] != "reset_password" or record["expires_at"] <= now:
+            return False
+        user = db["users"].get(record["user_id"])
+        if not user or not user.get("email_verified", True):
+            return False
+        user["password_hash"] = _hasher.hash(new_password)
+        user["password_updated_at"] = datetime.now(timezone.utc).isoformat()
+        db["sessions"] = {key: value for key, value in db["sessions"].items() if value["user_id"] != user["id"]}
+        db["action_tokens"] = {key: value for key, value in db["action_tokens"].items() if value["user_id"] != user["id"]}
+        return True
 
 
 def issue_google_nonce() -> str:
@@ -190,8 +265,11 @@ def change_password(user_id: str, current_password: str, new_password: str) -> b
         user = db["users"].get(user_id)
         if user is None:
             return False
+        password_hash = user.get("password_hash")
+        if not password_hash:
+            return False
         try:
-            valid = _hasher.verify(user["password_hash"], current_password)
+            valid = _hasher.verify(password_hash, current_password)
         except (VerifyMismatchError, VerificationError, InvalidHashError):
             valid = False
         if not valid:
@@ -201,6 +279,7 @@ def change_password(user_id: str, current_password: str, new_password: str) -> b
         user["password_updated_at"] = now
         # Revoke every existing session after a password change.
         db["sessions"] = {key: value for key, value in db["sessions"].items() if value["user_id"] != user_id}
+        db["action_tokens"] = {key: value for key, value in db.get("action_tokens", {}).items() if value["user_id"] != user_id}
         return True
 
 

@@ -35,9 +35,10 @@ Only the Llama model can currently be used with the chat, completion, query, and
 - JSON request bodies should use `Content-Type: application/json`.
 - The default base URL is `http://localhost:8000`.
 - Model IDs are the stable API identifiers shown by `GET /v1/models`.
-- All API, model, session, job, health, and docs routes require an authenticated account. The HTML page at `/` and the auth endpoints below are public.
+- In `APP_ENV=production`, API, model, session, job, health, and documentation routes require an authenticated account. The HTML page at `/` and auth endpoints are public. In `APP_ENV=development`, authentication is bypassed for localhost development only; never use that mode on a public hostname.
 - Authentication uses an HttpOnly, SameSite=Strict session cookie. The raw cookie token is not stored in the JSON account database; only its SHA-256 digest is stored.
 - The server binds to loopback in the documented local setup. Do not expose it to the internet without HTTPS, email verification/recovery, and an operational security review.
+- Verification and reset tokens are temporarily carried by Celery/Redis for mail delivery. Keep Redis private, authenticated, and TLS-protected when it crosses a trust boundary; never expose its port publicly.
 - Standard FastAPI validation failures return HTTP `422` with a `detail` field.
 
 ## Authentication and accounts
@@ -46,7 +47,7 @@ Account credentials are stored in `DATA_DIR/auth/accounts.json`. Passwords are h
 
 ### `POST /auth/signup`
 
-Creates an account and signs in. Registration is enabled by default; set `ALLOW_SIGNUP=false` after creating permitted accounts to close it. Passwords must contain 12–128 characters.
+Creates a pending account and sends a single-use email verification link. It does not create an authenticated session until verification succeeds. Registration is enabled by default; set `ALLOW_SIGNUP=false` after creating permitted accounts to close it. Passwords must contain 12–128 characters. SMTP and an HTTPS `APP_BASE_URL` must be configured (except localhost development).
 
 Request:
 
@@ -54,7 +55,23 @@ Request:
 {"email":"person@example.com","display_name":"Avery","password":"a long unique passphrase"}
 ```
 
-Returns `201 Created`, sets the session cookie, and returns `{ "authenticated": true, "user": { "id", "email", "display_name", "created_at" } }`. Returns `409` for an existing email, `422` for invalid input, `429` after signup rate limits, or `403` when signup is disabled.
+Returns `202 Accepted` with a generic verification message to avoid disclosing whether the email is already registered. Returns `422` for invalid input, `429` after signup rate limits, `403` when signup is disabled, or `503` when mail delivery is not configured.
+
+### `POST /auth/verify`
+
+Accepts `{"token":"<email verification token>"}`. The token is stored only as a SHA-256 digest, expires after 30 minutes, and is single-use. Returns `{ "verified": true }`; invalid or expired tokens return `400`. The web UI accepts the emailed `#verify=...` link and calls this endpoint; the fragment keeps the token out of HTTP requests and access logs.
+
+### `POST /auth/verification`
+
+Accepts `{"email":"person@example.com"}` and resends a verification link when a pending account exists. The response is generic regardless of account existence.
+
+### `POST /auth/password/forgot`
+
+Accepts `{"email":"person@example.com"}` and sends a reset link only for an existing, verified password account. The response is generic regardless of account existence.
+
+### `POST /auth/password/reset`
+
+Accepts `{"token":"<reset token>","new_password":"a new long passphrase"}`. Tokens expire after 30 minutes and can be used once. A successful reset revokes all active sessions. The UI accepts the emailed `#reset=...` link; the fragment keeps the token out of HTTP requests and access logs. Invalid or expired tokens return `400`.
 
 ### `POST /auth/login`
 
@@ -64,7 +81,15 @@ Signs in with an email and password. Request:
 {"email":"person@example.com","password":"a long unique passphrase"}
 ```
 
-Returns `200`, sets a new session cookie, and returns the public user object. Incorrect credentials use the same `401` response. Login attempts are rate-limited per IP and email.
+Returns `200`, sets a new session cookie, and returns the public user object with `id`, `email`, `display_name`, `created_at`, `email_verified`, and `auth_methods`. Incorrect credentials use the same `401` response. Unverified email accounts receive `403`. Login attempts are rate-limited per IP and email.
+
+### Google Identity Services
+
+Set `GOOGLE_CLIENT_ID` to a Google OAuth Web application client ID and add the app origin (for local development, `http://localhost:8000`) to its authorized JavaScript origins in Google Cloud Console. No client secret is used by this browser flow.
+
+`GET /auth/google/config` returns `{ "enabled": false }` when unconfigured. When enabled, it returns the client ID and a short-lived one-time nonce used to bind the credential to this sign-in attempt. The UI uses Google Identity Services to obtain the ID token.
+
+`POST /auth/google` accepts `{ "credential": "<Google ID token>" }`. The server verifies the signature, audience, issuer, expiry, verified email, and nonce, then finds or creates the local account and sets the standard JUNGLEGREEN session cookie. If the verified email already belongs to a password account, Google is not automatically linked; the existing sign-in method must be used. New-account creation observes `ALLOW_SIGNUP`; Google sign-in is rate-limited. Errors include `401` for invalid credentials, `403` when signup is disabled for a new account, `409` for an email or identity conflict, and `503` when Google sign-in is not configured.
 
 ### `GET /auth/me`
 
@@ -96,7 +121,7 @@ Requires authentication. Changes the password, revokes all existing sessions, an
 {"current_password":"old long passphrase","new_password":"new unique passphrase, 12+ chars"}
 ```
 
-Password reset by email and email verification are not implemented because this local server has no email-delivery integration.
+Password reset is available through the email flow above. Google-only accounts do not have a local password to change.
 
 ## Health
 
@@ -458,7 +483,7 @@ For SSE routes, errors may occur after the HTTP response has started. These are 
 
 ## Configuration
 
-Settings are read from process environment variables and `.env`:
+Settings are read from process environment variables and `.env`. For setup instructions and detailed explanations of every setting, see [ENVIRONMENT.md](ENVIRONMENT.md).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -474,6 +499,15 @@ Settings are read from process environment variables and `.env`:
 | `MAX_TOKENS` | `1024` | Default generation limit when request omits it. |
 | `API_PORT` | `8000` | Compose host port setting. |
 | `ALLOW_SIGNUP` | `true` | Allow account registration. Set false to close signup. |
+| `GOOGLE_CLIENT_ID` | empty | Optional Google OAuth Web client ID; enables Google sign-in when configured. |
+| `APP_BASE_URL` | `http://localhost:8000` | Public application URL used in email links. Use HTTPS for release deployments. |
+| `SMTP_HOST` | empty | SMTP relay hostname; required for signup verification and password recovery. |
+| `SMTP_PORT` | `587` | SMTP port. |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | empty | Optional SMTP relay credentials. |
+| `SMTP_FROM_EMAIL` | empty | Verified sender address used for account email. |
+| `SMTP_FROM_NAME` | `JUNGLEGREEN` | Sender display name. |
+| `SMTP_STARTTLS` | `true` | Upgrade SMTP to TLS when `SMTP_SSL` is false. |
+| `SMTP_SSL` | `false` | Use implicit TLS for SMTP (commonly port 465). |
 | `SESSION_TTL_SECONDS` | `604800` | Server-side session lifetime. |
 | `SESSION_COOKIE_SECURE` | `false` | Set true when served through HTTPS. |
 | `ALLOWED_ORIGINS` | localhost and 127.0.0.1 on port 8000 | Comma-separated allowed origins for state-changing requests. |
@@ -488,5 +522,5 @@ Settings are read from process environment variables and `.env`:
 - The GUI stores only the active session ID and selected model in browser local storage; account identity comes from the authenticated server session.
 - Model files are read from `MODEL_DIR`; they are not copied by the API.
 - Routes check the authenticated user against session and job ownership before returning data or event streams.
-- Signup and login attempts are rate-limited. Email verification, password reset by email, MFA, and account deletion are not implemented.
+- Signup, login, verification resend, Google sign-in, and password recovery are rate-limited. Email verification and one-time password-reset links are enabled when SMTP is configured. MFA and account deletion are not implemented.
 - Keep the service on loopback unless TLS and a reviewed deployment configuration are in place.

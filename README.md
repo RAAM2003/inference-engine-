@@ -46,14 +46,14 @@ In a second terminal, with the same environment:
 
 ```sh
 source .venv/bin/activate
-celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
+celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q celery,mail
 ```
 
 The API listens on port `8000`; the chat UI is at `/` and interactive docs are at `/docs`. The UI has searchable chat history, account signup/sign-in, password changes, and a white alpine theme. Account sessions are server-validated; chat sessions and jobs are owned by a user ID. Keep Redis running, then start the worker in its own terminal:
 
 ```sh
 source .venv/bin/activate
-celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1
+celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q celery,mail
 ```
 
 The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat session transcripts and episodic memories are saved as JSON under `data/sessions/`. Each session is isolated; requests include recent verbatim turns plus recent and keyword-relevant episode notes, while the full transcript remains archived. The finite model context prevents sending an unlimited transcript verbatim on every request. Both `POST /v1/chat/completions` and `POST /v1/jobs` accept an optional `session_id` to use this persistent memory. Without a session ID, callers must send their prior messages in `messages`; the API adds a continuity instruction when earlier turns are present. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
@@ -64,6 +64,8 @@ The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_
 
 Copy `.env.example` to `.env` and adjust as needed:
 
+For a complete reference to every setting, its behavior, and release configuration, see [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md). Local `.env` files should use `APP_ENV=development`; deployments must explicitly use `APP_ENV=production` so account authentication—including `/docs`—is enforced.
+
 - `MODEL_DIR`: parent directory containing the GGUF files; defaults to `~/Downloads`.
 - `LLAMA_MODEL_FILE`, `WAN_MODEL_FILE`, `MUSIC_MODEL_FILE`: filenames relative to `MODEL_DIR`.
 - `DATA_DIR`: local JSON job records; defaults to `./data`.
@@ -73,6 +75,13 @@ Copy `.env.example` to `.env` and adjust as needed:
 - `SESSION_TTL_SECONDS`: server-side login session lifetime (default seven days).
 - `SESSION_COOKIE_SECURE`: set `true` when serving through HTTPS; leave `false` for local HTTP on localhost.
 - `ALLOWED_ORIGINS`: comma-separated exact origins allowed to make state-changing requests.
+- `GOOGLE_CLIENT_ID`: optional Google OAuth Web client ID. Add the app origin (for local development, `http://localhost:8000`) to its authorized JavaScript origins in Google Cloud Console, set this value, and restart the API. The Google button appears only when configured.
+- `APP_BASE_URL`: public HTTPS URL used in verification and recovery emails. Keep the localhost HTTP default for local development.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`, `SMTP_STARTTLS`, `SMTP_SSL`: SMTP relay settings. Signup by password is disabled with a clear configuration error until SMTP and an HTTPS public URL are configured; localhost HTTP is allowed for development.
+
+Google sign-in uses Google Identity Services. The browser sends Google's ID token to this API; the server verifies its signature, audience, issuer, expiry, verified email, and one-time nonce before issuing its own session cookie. Use the OAuth **Web application** client ID; no client secret belongs in this app. Google-created accounts use the same per-user ownership model. To avoid account takeover, Google does not automatically attach itself to an existing password account by matching email. When `ALLOW_SIGNUP=false`, existing accounts may sign in, but new Google accounts cannot be created.
+
+Password signup now requires a single-use 30-minute email verification link. The UI includes resend verification and forgot-password flows; reset links are also single-use and revoke existing sessions when used. Password login is blocked until email is verified. Email sends are queued on Celery's `mail` queue with retries, so the worker must consume both `celery` and `mail` queues (as in the command above). Existing accounts created before this change are treated as verified to preserve access. Before release, configure an authenticated TLS SMTP relay, set `APP_BASE_URL` to the HTTPS production origin, add that origin to `ALLOWED_ORIGINS`, and set `SESSION_COOKIE_SECURE=true`.
 
 Model paths are resolved at runtime from the environment. The project does not copy, modify, or upload model files.
 
@@ -128,4 +137,4 @@ Replace `SESSION_ID` with the `id` from the first response. A session request on
 
 ## Scaling
 
-Run one worker per available model-serving memory budget. Celery can distribute jobs across workers when they share the same Redis broker and model storage. For horizontal scaling across hosts, set the same `REDIS_URL`, `MODEL_DIR` (shared read-only storage), and `DATA_DIR` (shared writable storage, or replace the JSON store with object storage/database) on each host. The included JSON store is suitable for a single host or a shared filesystem with atomic rename semantics; it is not a distributed database. Increase API replicas independently from inference workers. The service has password authentication, rate limits, origin checks, per-user ownership, and HttpOnly session cookies, but does not include email verification, password-reset email, MFA, or account recovery. Keep it on loopback by default; add TLS and an email-verification/recovery flow before internet-facing deployment.
+Run one worker per available model-serving memory budget. Celery can distribute jobs across workers when they share the same Redis broker and model storage. For horizontal scaling across hosts, set the same `REDIS_URL`, `MODEL_DIR` (shared read-only storage), and `DATA_DIR` (shared writable storage, or replace the JSON store with object storage/database) on each host. The included account and session JSON store is designed for one host/process group, not horizontally scaled API replicas or a shared network filesystem. Use a transactional shared database and a production identity/session design before multi-host public deployment. MFA, account deletion, and a full security review are also still outstanding. The included localhost configuration is for development; do not expose it to the internet as-is.

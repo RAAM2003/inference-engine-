@@ -1,4 +1,6 @@
+import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 from uuid import uuid4
@@ -13,6 +15,8 @@ from starlette.concurrency import run_in_threadpool
 from app.celery_app import celery_app
 from app import auth_store
 from app.config import get_settings
+from app.mailer import email_ready
+from app.mail_tasks import send_account_email
 from app.engine import chat, completion, stream_chat
 from app.models import registry, require_chat_model
 from app.storage import (
@@ -29,6 +33,7 @@ from app.storage import (
 from app.tasks import run_chat
 
 app = FastAPI(title="Local Inference Engine", version="0.1.0")
+logger = logging.getLogger("inference_engine.auth")
 SESSION_COOKIE = "jg_session"
 PUBLIC_ROUTES = {
     ("GET", "/"),
@@ -39,6 +44,10 @@ PUBLIC_ROUTES = {
     ("POST", "/auth/logout"),
     ("GET", "/auth/google/config"),
     ("POST", "/auth/google"),
+    ("POST", "/auth/verify"),
+    ("POST", "/auth/verification"),
+    ("POST", "/auth/password/forgot"),
+    ("POST", "/auth/password/reset"),
 }
 
 
@@ -51,7 +60,14 @@ async def authentication_and_security(request: Request, call_next):
         if origin.rstrip("/") not in allowed_origins:
             return JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
 
-    if (request.method, request.url.path) not in PUBLIC_ROUTES:
+    if settings.app_env == "development":
+        # Development bypass is deliberately restricted to loopback hostnames.
+        if request.url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            return JSONResponse(status_code=403, content={"detail": "Development mode is limited to localhost"})
+        if request.url.path.startswith("/auth/") and (request.method, request.url.path) != ("GET", "/auth/me"):
+            return JSONResponse(status_code=404, content={"detail": "Authentication endpoints are disabled in development mode"})
+        request.state.user = _development_user()
+    elif (request.method, request.url.path) not in PUBLIC_ROUTES:
         user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
         if user is None:
             return JSONResponse(status_code=401, content={"detail": "Authentication required"})
@@ -60,7 +76,7 @@ async def authentication_and_security(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -72,7 +88,7 @@ def _set_session_cookie(response: Response, token: str) -> None:
         value=token,
         max_age=settings.session_ttl_seconds,
         httponly=True,
-        secure=settings.session_cookie_secure,
+        secure=settings.secure_session_cookie,
         samesite="strict",
         path="/",
     )
@@ -90,6 +106,28 @@ def _check_password_policy(password: str) -> None:
         raise HTTPException(422, "Password must be 12 to 128 characters long")
 
 
+def _development_user() -> dict:
+    settings = get_settings()
+    email = settings.dev_user_email.strip() or "dev@localhost"
+    username = settings.dev_username.strip() or "Local developer"
+    existing = auth_store.user_by_email(email)
+    if existing:
+        user = existing
+        user["display_name"] = username
+        user["dev_mode"] = True
+        return user
+    user_id = "dev-" + hashlib.sha256(email.lower().encode("utf-8")).hexdigest()[:24]
+    return {
+        "id": user_id,
+        "email": email,
+        "display_name": username,
+        "created_at": "",
+        "email_verified": True,
+        "auth_methods": [],
+        "dev_mode": True,
+    }
+
+
 class SignupRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     display_name: str = Field(min_length=1, max_length=60)
@@ -103,6 +141,18 @@ class LoginRequest(BaseModel):
 
 class GoogleLoginRequest(BaseModel):
     credential: str = Field(min_length=20, max_length=8192)
+
+
+class EmailRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+
+class TokenRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
+
+
+class PasswordResetRequest(TokenRequest):
+    new_password: str = Field(min_length=1, max_length=128)
 
 
 class ProfileRequest(BaseModel):
@@ -120,11 +170,13 @@ def chat_ui():
     return HTMLResponse(page.read_text(encoding="utf-8"))
 
 
-@app.post("/auth/signup", status_code=201)
-def signup(payload: SignupRequest, request: Request, response: Response):
+@app.post("/auth/signup", status_code=202)
+def signup(payload: SignupRequest, request: Request):
     settings = get_settings()
     if not settings.allow_signup:
         raise HTTPException(403, "New account registration is disabled")
+    if not email_ready():
+        raise HTTPException(503, "Email verification is not configured. Contact the service administrator.")
     client_ip = request.client.host if request.client else "unknown"
     allowed, retry_after = auth_store.consume_rate_limit(f"signup:{client_ip}", 8, 3600)
     if not allowed:
@@ -135,20 +187,86 @@ def signup(payload: SignupRequest, request: Request, response: Response):
         raise HTTPException(422, "Display name cannot be blank")
     _check_password_policy(payload.password)
     try:
-        user, first_account = auth_store.create_account(email, display_name, payload.password)
-    except FileExistsError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        user, _first_account = auth_store.create_account(email, display_name, payload.password)
+    except FileExistsError:
+        # Keep account existence out of the response; a separate sign-in attempt
+        # or verification email lets the owner recover access.
+        return JSONResponse(status_code=202, content={"verification_required": True, "message": "If this address can be registered, a verification link will be sent."})
+    token = auth_store.issue_action_token(user["id"], "verify_email")
+    try:
+        send_account_email.delay(email, token, "verify_email")
+    except Exception as exc:
+        logger.error("Could not queue account verification email (%s)", type(exc).__name__)
+        raise HTTPException(503, "Your account is saved, but the email queue is unavailable. Please retry verification shortly.") from exc
+    return JSONResponse(status_code=202, content={"verification_required": True, "message": "If this address can be registered, a verification link will be sent."})
+
+
+@app.post("/auth/verify")
+def verify_email(payload: TokenRequest):
+    verified = auth_store.verify_email_token(payload.token)
+    if verified is None:
+        raise HTTPException(400, "This verification link is invalid, expired, or already used")
+    user, first_account = verified
     if first_account:
         adopt_legacy_data(user["id"])
-    _set_session_cookie(response, auth_store.issue_session(user["id"]))
-    return {"authenticated": True, "user": user}
+    return {"verified": True, "message": "Email verified. You can now sign in."}
+
+
+@app.post("/auth/verification")
+def resend_verification(payload: EmailRequest, request: Request):
+    email = _email(payload.email)
+    client_ip = request.client.host if request.client else "unknown"
+    email_key = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    allowed, retry_after = auth_store.consume_rate_limit(f"verify-resend:{client_ip}", 6, 900)
+    email_allowed, email_retry = auth_store.consume_rate_limit(f"verify-resend-email:{email_key}", 3, 3600)
+    if not allowed or not email_allowed:
+        raise HTTPException(429, f"Too many requests. Try again in {max(retry_after, email_retry)} seconds.")
+    user = auth_store.user_needing_verification(email)
+    if user and email_ready():
+        token = auth_store.issue_action_token(user["id"], "verify_email")
+        try:
+            send_account_email.delay(email, token, "verify_email")
+        except Exception as exc:
+            logger.error("Could not queue verification email (%s)", type(exc).__name__)
+    return {"message": "If the address needs verification, an email will be sent."}
+
+
+@app.post("/auth/password/forgot")
+def forgot_password(payload: EmailRequest, request: Request):
+    email = _email(payload.email)
+    client_ip = request.client.host if request.client else "unknown"
+    email_key = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    allowed, retry_after = auth_store.consume_rate_limit(f"password-reset:{client_ip}", 6, 900)
+    email_allowed, email_retry = auth_store.consume_rate_limit(f"password-reset-email:{email_key}", 3, 3600)
+    if not allowed or not email_allowed:
+        raise HTTPException(429, f"Too many requests. Try again in {max(retry_after, email_retry)} seconds.")
+    user = auth_store.user_for_password_reset(email)
+    if user and email_ready():
+        token = auth_store.issue_action_token(user["id"], "reset_password")
+        try:
+            send_account_email.delay(email, token, "reset_password")
+        except Exception as exc:
+            logger.error("Could not queue password reset email (%s)", type(exc).__name__)
+    return {"message": "If an eligible account exists, a password reset link will be sent."}
+
+
+@app.post("/auth/password/reset")
+def reset_password(payload: PasswordResetRequest):
+    _check_password_policy(payload.new_password)
+    if not auth_store.reset_password(payload.token, payload.new_password):
+        raise HTTPException(400, "This reset link is invalid, expired, or already used")
+    return {"reset": True, "message": "Password updated. Sign in with your new password."}
 
 
 @app.get("/auth/google/config")
-def google_signin_config():
+def google_signin_config(request: Request):
     settings = get_settings()
     if not settings.google_client_id:
         return {"enabled": False}
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = auth_store.consume_rate_limit(f"google-config:{client_ip}", 60, 60)
+    if not allowed:
+        raise HTTPException(429, f"Too many sign-in initializations. Try again in {retry_after} seconds.")
     return {"enabled": True, "client_id": settings.google_client_id, "nonce": auth_store.issue_google_nonce()}
 
 
@@ -164,14 +282,15 @@ def google_signin(payload: GoogleLoginRequest, request: Request, response: Respo
     try:
         from google.auth.transport.requests import Request as GoogleRequest
         from google.oauth2 import id_token
-        claims = id_token.verify_oauth2_token(payload.credential, GoogleRequest(), settings.google_client_id)
+        claims = id_token.verify_oauth2_token(payload.credential, GoogleRequest(timeout=5), settings.google_client_id)
     except Exception as exc:
         raise HTTPException(401, "Google credential could not be verified") from exc
-    email = claims.get("email", "").strip().lower()
+    email_claim = claims.get("email")
+    email = email_claim.strip().lower() if isinstance(email_claim, str) else ""
     nonce = claims.get("nonce", "")
     valid_email = bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
     if (claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}
-            or not claims.get("sub") or not claims.get("email_verified") or not valid_email
+            or not claims.get("sub") or claims.get("email_verified") is not True or not valid_email
             or not auth_store.consume_google_nonce(nonce)):
         raise HTTPException(401, "Google credential is invalid or expired; try again")
     try:
@@ -199,22 +318,48 @@ def login(payload: LoginRequest, request: Request, response: Response):
     user = auth_store.verify_credentials(email, payload.password)
     if user is None:
         raise HTTPException(401, "Email or password is incorrect")
+    if not user.get("email_verified", True):
+        raise HTTPException(403, "Verify your email before signing in")
     _set_session_cookie(response, auth_store.issue_session(user["id"]))
     return {"authenticated": True, "user": user}
 
 
 @app.get("/auth/me")
 def current_user(request: Request):
+    settings = get_settings()
+    if settings.app_env == "development":
+        return {
+            "authenticated": True,
+            "auth_required": False,
+            "dev_mode": True,
+            "user": request.state.user,
+            "signup_enabled": False,
+            "email_auth_enabled": False,
+            "google_signin_enabled": False,
+        }
+    email_auth_enabled = email_ready()
     user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
     if user is None:
-        return {"authenticated": False, "user": None, "signup_enabled": get_settings().allow_signup}
-    return {"authenticated": True, "user": user, "signup_enabled": get_settings().allow_signup}
+        return {
+            "authenticated": False,
+            "user": None,
+            "signup_enabled": settings.allow_signup and email_auth_enabled,
+            "email_auth_enabled": email_auth_enabled,
+            "google_signin_enabled": bool(settings.google_client_id),
+        }
+    return {
+        "authenticated": True,
+        "user": user,
+        "signup_enabled": settings.allow_signup and email_auth_enabled,
+        "email_auth_enabled": email_auth_enabled,
+        "google_signin_enabled": bool(settings.google_client_id),
+    }
 
 
 @app.post("/auth/logout")
 def logout(request: Request, response: Response):
     auth_store.revoke_session(request.cookies.get(SESSION_COOKIE))
-    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=get_settings().session_cookie_secure, samesite="strict")
+    response.delete_cookie(key=SESSION_COOKIE, path="/", httponly=True, secure=get_settings().secure_session_cookie, samesite="strict")
     return {"authenticated": False}
 
 
@@ -433,25 +578,25 @@ async def query(request: QueryRequest):
 
 
 @app.post("/v1/jobs", status_code=202)
-def submit_job(request: ChatRequest):
+def submit_job(payload: ChatRequest, http_request: Request):
     try:
         # Validate model and path before accepting work.
         from app.models import require_chat_model
-        require_chat_model(request.model)
+        require_chat_model(payload.model)
     except (ValueError, FileNotFoundError, NotImplementedError) as exc:
         raise _http_error(exc) from exc
     try:
-        owner_user_id = request.state.user["id"]
-        messages, user_text = _request_context(request, owner_user_id)
+        owner_user_id = http_request.state.user["id"]
+        messages, user_text = _request_context(payload, owner_user_id)
     except HTTPException:
         raise
     except (ValueError, FileNotFoundError) as exc:
         raise _http_error(exc) from exc
-    session_id = request.session_id
+    session_id = payload.session_id
 
     job_id = str(uuid4())
-    save_job(job_id, status="queued", model=request.model, session_id=session_id, owner_user_id=owner_user_id, request={"messages": request.messages, "options": _options(request)})
-    run_chat.apply_async(args=[request.model, messages, _options(request), session_id, user_text, owner_user_id], task_id=job_id)
+    save_job(job_id, status="queued", model=payload.model, session_id=session_id, owner_user_id=owner_user_id, request={"messages": payload.messages, "options": _options(payload)})
+    run_chat.apply_async(args=[payload.model, messages, _options(payload), session_id, user_text, owner_user_id], task_id=job_id)
     return {"id": job_id, "object": "inference.job", "status": "queued", "session_id": session_id, "status_url": f"/v1/jobs/{job_id}"}
 
 
