@@ -36,8 +36,8 @@ Only the Llama model can currently be used with the chat, completion, query, and
 - The default base URL is `http://localhost:8000`.
 - Model IDs are the stable API identifiers shown by `GET /v1/models`.
 - In `APP_ENV=production`, API, model, session, job, health, and documentation routes require an authenticated account. The HTML page at `/` and auth endpoints are public. In `APP_ENV=development`, authentication is bypassed for localhost development only; never use that mode on a public hostname.
-- Authentication uses an HttpOnly, SameSite=Strict session cookie. The raw cookie token is not stored in the JSON account database; only its SHA-256 digest is stored.
-- The server binds to loopback in the documented local setup. Do not expose it to the internet without HTTPS, email verification/recovery, and an operational security review.
+- Browser authentication uses an HttpOnly, SameSite=Strict session cookie. Raw session and service API key values are never stored; only SHA-256 digests are kept in the filesystem account store.
+- The server binds to loopback in the documented local setup. Public deployments need HTTPS, an intentional signup policy (verified email or closed registration), secure session cookies, and an operational security review.
 - Verification and reset tokens are temporarily carried by Celery/Redis for mail delivery. Keep Redis private, authenticated, and TLS-protected when it crosses a trust boundary; never expose its port publicly.
 - Standard FastAPI validation failures return HTTP `422` with a `detail` field.
 
@@ -47,7 +47,7 @@ Account credentials are stored in `DATA_DIR/auth/accounts.json`. Passwords are h
 
 ### `POST /auth/signup`
 
-Creates a pending account and sends a single-use email verification link. It does not create an authenticated session until verification succeeds. Registration is enabled by default; set `ALLOW_SIGNUP=false` after creating permitted accounts to close it. Passwords must contain 12–128 characters. SMTP and an HTTPS `APP_BASE_URL` must be configured (except localhost development).
+Creates a password account. When SMTP email is configured, the account remains pending until the single-use verification link is used. Without SMTP, the account is marked verified and signed in immediately, like a local-first workspace; password recovery and email verification are unavailable until SMTP is configured. Registration is enabled by default; set `ALLOW_SIGNUP=false` after creating permitted accounts to close it. Passwords must contain 12–128 characters.
 
 Request:
 
@@ -55,7 +55,7 @@ Request:
 {"email":"person@example.com","display_name":"Avery","password":"a long unique passphrase"}
 ```
 
-Returns `202 Accepted` with a generic verification message to avoid disclosing whether the email is already registered. Returns `422` for invalid input, `429` after signup rate limits, `403` when signup is disabled, or `503` when mail delivery is not configured.
+Returns `202 Accepted` with a generic verification message when email verification is enabled. Without SMTP, returns `201 Created`, sets the authenticated session cookie, and returns the new user. Returns `409` for a duplicate email in no-email mode, `422` for invalid input, `429` after signup rate limits, or `403` when signup is disabled.
 
 ### `POST /auth/verify`
 
@@ -96,10 +96,10 @@ Set `GOOGLE_CLIENT_ID` to a Google OAuth Web application client ID and add the a
 Public status endpoint used by the sign-in page. Returns `200` in either state:
 
 ```json
-{"authenticated":false,"user":null,"signup_enabled":true}
+{"authenticated":false,"user":null,"signup_enabled":true,"email_auth_enabled":true,"email_verification_enabled":false}
 ```
 
-When signed in, `user` contains `id`, `email`, `display_name`, and `created_at`.
+When signed in, `user` contains `id`, `email`, `display_name`, and `created_at`. `email_verification_enabled` reports whether SMTP email verification and recovery are configured. Password login remains available without SMTP.
 
 ### `POST /auth/logout`
 
@@ -122,6 +122,16 @@ Requires authentication. Changes the password, revokes all existing sessions, an
 ```
 
 Password reset is available through the email flow above. Google-only accounts do not have a local password to change.
+
+### Service API keys
+
+Signed-in users can create expiring service keys from the account menu's **Service API keys** panel or through these endpoints:
+
+- `POST /auth/api-keys` with `{"name":"Revolution Agent Space","expires_in_days":30}` creates a key. Expiry must be 1–365 days. The raw key is returned once; copy it when created.
+- `GET /auth/api-keys` lists the signed-in user's key names, IDs, and expiry dates. It never returns key material.
+- `DELETE /auth/api-keys/{key_id}` revokes one of the signed-in user's keys.
+
+Keys are stored as SHA-256 digests under `DATA_DIR/auth/accounts.json`. They are accepted only as `Authorization: Bearer <key>` on `POST /v1/chat/completions`; other routes reject service-key auth. Expired and revoked keys are rejected. Set the copied value as `INFERENCE_API_KEY` in Revolution's environment, then restart its worker.
 
 ## Health
 

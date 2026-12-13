@@ -24,8 +24,11 @@ The service loads model files lazily when a process first needs inference. The A
 | Variable | Default | Capability and use |
 | --- | --- | --- |
 | `DATA_DIR` | `./data` | Local root for account JSON, session transcripts and memories, job JSON, and event journals. Use persistent storage and back it up. The account/session JSON store is for a single host; it is not a distributed database. |
-| `REDIS_URL` | `redis://localhost:6379/0` | Celery broker/result backend plus the live token-event stream and `mail` task queue. Keep Redis private. Use authentication and TLS when traffic crosses a trust boundary. |
+| `REDIS_URL` | `redis://localhost:6379/0` in code; `redis://localhost:6381/0` in `.env.example` | Celery broker/result backend plus the live token-event stream and `mail` task queue. Compose overrides this with its private `redis:6379` address. Keep Redis private. Use authentication and TLS when traffic crosses a trust boundary. |
 | `API_PORT` | `8000` | Host port published by the supplied Docker Compose file. The container listens on port 8000; when running Uvicorn directly, its `--port` argument controls the listening port. |
+| `API_BIND` | `127.0.0.1` | Host interface used for the published API port. Keep loopback binding for a host-only development setup. |
+| `REDIS_HOST_PORT` | `6381` | Host port published for optional Redis tools. The API and worker use Redis on the private Compose network and do not use this host mapping. |
+| `INFERENCE_NETWORK_NAME` | `local-inference` | Stable Docker network name that lets a separate application container join the inference API network. The API is reachable there as `http://inference-api:8000`. |
 
 The Celery worker must consume both chat and email queues. The documented local command is:
 
@@ -46,18 +49,18 @@ celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q ce
 | `ALLOWED_ORIGINS` | `http://localhost:8000,http://127.0.0.1:8000` | Comma-separated exact origins allowed on state-changing requests. Include scheme and port; do not add paths. Configure the browser-facing production origin here. |
 | `GOOGLE_CLIENT_ID` | empty | Optional Google OAuth Web application client ID. Setting it enables the Google sign-in button. Register the app's browser origin in Google Cloud Console. This is a public client ID; do not put a client secret in the browser or this setting. |
 
-Password signup requires email delivery configuration below. Google signup can work without SMTP, but Google must be configured. Existing accounts remain usable when signup is disabled.
+Password signup works without email delivery: new accounts are marked verified and signed in immediately. Configure SMTP to require email verification and enable password recovery. Google signup also works without SMTP when Google is configured. Set `ALLOW_SIGNUP=false` after creating the intended accounts to close registration while keeping existing accounts usable.
 
 Development mode has no password or sign-out flow: all local visitors to the localhost UI share the configured development identity. Do not use it on a public hostname. Set `DEV_USER_EMAIL` to the email on your existing local account if you want development mode to reuse that account's chat ownership. Production mode requires the normal account flow and protects the API documentation with the same session cookie as the chat UI.
 
 ## Verification and recovery email
 
-Password signup and password recovery send one-time links through SMTP and the Celery `mail` queue. Production email links require an HTTPS `APP_BASE_URL`; plain HTTP is accepted only for `localhost` or `127.0.0.1` development.
+When SMTP is configured, password signup verification and password recovery send one-time links through SMTP and the Celery `mail` queue. Production email links require an HTTPS `APP_BASE_URL`; plain HTTP is accepted only for `localhost` or `127.0.0.1` development. Without SMTP, password accounts are immediately verified and recovery is unavailable.
 
 | Variable | Default | Capability and use |
 | --- | --- | --- |
 | `APP_BASE_URL` | `http://localhost:8000` | Public base URL placed in verification and password-reset links. Set this to the HTTPS URL users open in their browser. Its origin should also appear in `ALLOWED_ORIGINS`. |
-| `SMTP_HOST` | empty | Hostname of the SMTP relay. Required for password signup and recovery email. |
+| `SMTP_HOST` | empty | Hostname of the SMTP relay. Enables verification and recovery email; without it, password signup works without email verification. |
 | `SMTP_PORT` | `587` | SMTP relay port; valid range is 1–65535. Port 587 commonly uses STARTTLS; port 465 commonly uses implicit TLS. |
 | `SMTP_USERNAME` | empty | Optional SMTP account name. |
 | `SMTP_PASSWORD` | empty | Optional SMTP credential. Keep it only in the ignored local `.env` or a deployment secret store. |

@@ -70,7 +70,19 @@ async def authentication_and_security(request: Request, call_next):
     elif (request.method, request.url.path) not in PUBLIC_ROUTES:
         user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
         if user is None:
-            return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+            authorization = request.headers.get("authorization", "")
+            bearer = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            if bearer:
+                if request.method != "POST" or request.url.path != "/v1/chat/completions":
+                    return JSONResponse(status_code=403, content={"detail": "Service keys are only allowed for chat completions"})
+                user = auth_store.user_for_api_key(bearer)
+                if user is None:
+                    return JSONResponse(status_code=401, content={"detail": "Service key is invalid or expired"})
+                request.state.auth_method = "api_key"
+            else:
+                return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+        else:
+            request.state.auth_method = "session"
         request.state.user = user
 
     response = await call_next(request)
@@ -164,6 +176,11 @@ class PasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=1, max_length=128)
 
 
+class APIKeyCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    expires_in_days: int = Field(default=30, ge=1, le=365)
+
+
 @app.get("/", response_class=HTMLResponse)
 def chat_ui():
     page = Path(__file__).parent / "static" / "chat.html"
@@ -171,12 +188,11 @@ def chat_ui():
 
 
 @app.post("/auth/signup", status_code=202)
-def signup(payload: SignupRequest, request: Request):
+def signup(payload: SignupRequest, request: Request, response: Response):
     settings = get_settings()
     if not settings.allow_signup:
         raise HTTPException(403, "New account registration is disabled")
-    if not email_ready():
-        raise HTTPException(503, "Email verification is not configured. Contact the service administrator.")
+    verification_enabled = email_ready()
     client_ip = request.client.host if request.client else "unknown"
     allowed, retry_after = auth_store.consume_rate_limit(f"signup:{client_ip}", 8, 3600)
     if not allowed:
@@ -187,11 +203,22 @@ def signup(payload: SignupRequest, request: Request):
         raise HTTPException(422, "Display name cannot be blank")
     _check_password_policy(payload.password)
     try:
-        user, _first_account = auth_store.create_account(email, display_name, payload.password)
+        user, first_account = auth_store.create_account(
+            email, display_name, payload.password, email_verified=not verification_enabled
+        )
     except FileExistsError:
+        if not verification_enabled:
+            raise HTTPException(409, "An account with this email already exists")
         # Keep account existence out of the response; a separate sign-in attempt
         # or verification email lets the owner recover access.
         return JSONResponse(status_code=202, content={"verification_required": True, "message": "If this address can be registered, a verification link will be sent."})
+
+    if not verification_enabled:
+        if first_account:
+            adopt_legacy_data(user["id"])
+        _set_session_cookie(response, auth_store.issue_session(user["id"]))
+        return JSONResponse(status_code=201, content={"authenticated": True, "user": user})
+
     token = auth_store.issue_action_token(user["id"], "verify_email")
     try:
         send_account_email.delay(email, token, "verify_email")
@@ -337,21 +364,23 @@ def current_user(request: Request):
             "email_auth_enabled": False,
             "google_signin_enabled": False,
         }
-    email_auth_enabled = email_ready()
+    verification_enabled = email_ready()
     user = auth_store.user_for_session(request.cookies.get(SESSION_COOKIE))
     if user is None:
         return {
             "authenticated": False,
             "user": None,
-            "signup_enabled": settings.allow_signup and email_auth_enabled,
-            "email_auth_enabled": email_auth_enabled,
+            "signup_enabled": settings.allow_signup,
+            "email_auth_enabled": True,
+            "email_verification_enabled": verification_enabled,
             "google_signin_enabled": bool(settings.google_client_id),
         }
     return {
         "authenticated": True,
         "user": user,
-        "signup_enabled": settings.allow_signup and email_auth_enabled,
-        "email_auth_enabled": email_auth_enabled,
+        "signup_enabled": settings.allow_signup,
+        "email_auth_enabled": True,
+        "email_verification_enabled": verification_enabled,
         "google_signin_enabled": bool(settings.google_client_id),
     }
 
@@ -382,6 +411,30 @@ def change_password(payload: PasswordChangeRequest, request: Request, response: 
         raise HTTPException(400, "Current password is incorrect")
     _set_session_cookie(response, auth_store.issue_session(user_id))
     return {"changed": True}
+
+
+@app.post("/auth/api-keys", status_code=201)
+def create_service_api_key(payload: APIKeyCreateRequest, request: Request):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(422, "Key name cannot be blank")
+    try:
+        raw_key, record = auth_store.create_api_key(request.state.user["id"], name, payload.expires_in_days)
+    except KeyError as exc:
+        raise HTTPException(401, "Authentication required") from exc
+    return {**record, "key": raw_key, "message": "Copy this key now. It will not be shown again."}
+
+
+@app.get("/auth/api-keys")
+def get_service_api_keys(request: Request):
+    return {"data": auth_store.list_api_keys(request.state.user["id"])}
+
+
+@app.delete("/auth/api-keys/{key_id}")
+def delete_service_api_key(key_id: str, request: Request):
+    if not auth_store.revoke_api_key(request.state.user["id"], key_id):
+        raise HTTPException(404, "Service key not found")
+    return {"revoked": True}
 
 
 class ChatRequest(BaseModel):

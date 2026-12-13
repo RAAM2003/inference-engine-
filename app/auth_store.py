@@ -84,7 +84,7 @@ def user_by_email(email: str) -> dict | None:
         return _public_user(user) if user else None
 
 
-def create_account(email: str, display_name: str, password: str) -> tuple[dict, bool]:
+def create_account(email: str, display_name: str, password: str, email_verified: bool = False) -> tuple[dict, bool]:
     password_hash = _hasher.hash(password)
     with _locked_db() as db:
         if any(user["email"] == email for user in db["users"].values()):
@@ -95,7 +95,7 @@ def create_account(email: str, display_name: str, password: str) -> tuple[dict, 
             "email": email,
             "display_name": display_name,
             "password_hash": password_hash,
-            "email_verified": False,
+            "email_verified": email_verified,
             "legacy_owner_candidate": len(db["users"]) == 0,
             "created_at": now,
             "password_updated_at": now,
@@ -332,3 +332,58 @@ def consume_rate_limit(key: str, limit: int, window_seconds: int) -> tuple[bool,
         # Keep the auth file bounded as old rate-limit windows expire.
         db["rate_limits"] = {name: value for name, value in db["rate_limits"].items() if value["reset_at"] > now}
         return allowed, retry_after
+
+
+def create_api_key(user_id: str, name: str, expires_in_days: int) -> tuple[str, dict]:
+    raw_key = "infk_" + secrets.token_urlsafe(32)
+    key_id = uuid4().hex
+    now = time.time()
+    expires_at = now + expires_in_days * 86400
+    record = {
+        "id": key_id,
+        "user_id": user_id,
+        "name": name.strip()[:60],
+        "key_hash": hashlib.sha256(raw_key.encode("utf-8")).hexdigest(),
+        "created_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
+        "expires_at_epoch": expires_at,
+    }
+    with _locked_db() as db:
+        user = db["users"].get(user_id)
+        if user is None:
+            raise KeyError("Account not found")
+        keys = db.setdefault("api_keys", {})
+        keys[key_id] = record
+    return raw_key, {key: value for key, value in record.items() if key not in {"key_hash", "user_id", "expires_at_epoch"}}
+
+
+def user_for_api_key(raw_key: str | None) -> dict | None:
+    if not raw_key or len(raw_key) > 256 or not raw_key.startswith("infk_"):
+        return None
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _locked_db(write=False) as db:
+        record = next((item for item in db.get("api_keys", {}).values() if item.get("key_hash") == digest), None)
+        if not record or record.get("expires_at_epoch", 0) <= now:
+            return None
+        user = db["users"].get(record["user_id"])
+        return _public_user(user) if user else None
+
+
+def list_api_keys(user_id: str) -> list[dict]:
+    with _locked_db(write=False) as db:
+        records = [
+            {key: value for key, value in record.items() if key not in {"key_hash", "user_id", "expires_at_epoch"}}
+            for record in db.get("api_keys", {}).values()
+            if record.get("user_id") == user_id
+        ]
+    return sorted(records, key=lambda item: item.get("created_at", ""), reverse=True)
+
+
+def revoke_api_key(user_id: str, key_id: str) -> bool:
+    with _locked_db() as db:
+        record = db.setdefault("api_keys", {}).get(key_id)
+        if not record or record.get("user_id") != user_id:
+            return False
+        del db["api_keys"][key_id]
+        return True

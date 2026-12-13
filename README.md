@@ -26,12 +26,7 @@ brew services start redis
 redis-cli ping           # should print PONG
 ```
 
-Alternatively, with Docker Desktop installed and running, start the included Redis container:
-
-```sh
-cp .env.example .env
-docker compose up -d redis
-```
+To run only Redis in Docker while keeping inference on the host, copy `.env.example` to `.env` and run `docker compose up -d redis`. The Redis container publishes on host port `6381` by default; if you use this mode, set `REDIS_URL=redis://127.0.0.1:6381/0` in `.env` before starting the host API and worker.
 
 Then create the Python environment and start the API:
 
@@ -58,7 +53,43 @@ celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q ce
 
 The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat session transcripts and episodic memories are saved as JSON under `data/sessions/`. Each session is isolated; requests include recent verbatim turns plus recent and keyword-relevant episode notes, while the full transcript remains archived. The finite model context prevents sending an unlimited transcript verbatim on every request. Both `POST /v1/chat/completions` and `POST /v1/jobs` accept an optional `session_id` to use this persistent memory. Without a session ID, callers must send their prior messages in `messages`; the API adds a continuity instruction when earlier turns are present. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
 
-`docker compose up --build` also builds and runs API, worker, and Redis as containers. That option uses CPU inference in the container and may need substantial RAM. For Apple Silicon acceleration, run the Python API and worker directly on the host and use Compose only for Redis; install a Metal-enabled `llama-cpp-python` build as described by that project's installation guide.
+### Run the API, worker, and Redis in Docker
+
+The included Compose stack builds the CPU inference image, then runs the API, the Celery worker, and Redis together. Keep the GGUF model files on the host; the configured `MODEL_DIR` is mounted read-only at `/models` in both inference containers.
+
+```sh
+cp .env.example .env   # only if .env does not already exist
+# Edit MODEL_DIR in .env to the absolute host directory containing your GGUF files.
+docker compose up --build -d
+docker compose ps
+docker compose logs -f api worker
+```
+
+The API is available to host applications at `http://127.0.0.1:8000`. Redis is private to the Compose network and publishes on `127.0.0.1:6381` for optional host tools, avoiding the common host Redis port 6379 and Revolution's Redis port 6380. The image builds `llama-cpp-python` for CPU use. The model loads lazily in the API and worker; allow enough RAM for each process that performs inference.
+
+For authenticated production mode, set these values in `.env` before starting the stack:
+
+```dotenv
+APP_ENV=production
+APP_BASE_URL=https://inference.example.com
+ALLOWED_ORIGINS=https://inference.example.com
+SESSION_COOKIE_SECURE=true
+DATA_DIR=/data
+```
+
+Password signup works without SMTP: the account is marked verified and signed in immediately, like Revolution Agent Space. Configure SMTP (`SMTP_HOST`, `SMTP_FROM_EMAIL`, and related settings) to require email verification and enable password recovery, or configure `GOOGLE_CLIENT_ID` for Google sign-in. Set `ALLOW_SIGNUP=false` after creating permitted local accounts if you want to close registration. The sign-in UI is served at the same API URL. Keep `.env` private. In production, protected API, model, health, and documentation routes require a signed-in session.
+
+Account hashes, session digests, verification/reset tokens, rate limits, chat sessions, and job records are stored under `/data`. The Compose bind mount keeps them at `./data` on the host across container rebuilds and restarts. Passwords use Argon2id hashes and session cookies are stored as digests. Back up `./data` and protect it like account data. Redis carries Celery jobs and short-lived SSE replay events; it is not the durable account or chat store.
+
+To let a Revolution container call this API directly, attach that container to the inference network and configure Revolution with the Compose service alias:
+
+```sh
+docker network connect local-inference <revolution-container-name>
+# In Revolution's environment:
+INFERENCE_BASE_URL=http://inference-api:8000
+```
+
+For container-to-container requests, run the inference service with `APP_ENV=production`, create an expiring service key from the account menu, and configure Revolution's `INFERENCE_API_KEY`. Service keys can call only `POST /v1/chat/completions`; revoke or replace them from the same account menu. The development-mode API intentionally accepts unauthenticated requests only when the request hostname is localhost. If you customized `INFERENCE_NETWORK_NAME`, use that network name in `docker network connect`. For Apple Silicon Metal acceleration, keep the API and worker on the host and use Compose only for Redis; a Docker container uses the CPU build.
 
 ## Configuration
 
@@ -68,7 +99,7 @@ For a complete reference to every setting, its behavior, and release configurati
 
 - `MODEL_DIR`: parent directory containing the GGUF files; defaults to `~/Downloads`.
 - `LLAMA_MODEL_FILE`, `WAN_MODEL_FILE`, `MUSIC_MODEL_FILE`: filenames relative to `MODEL_DIR`.
-- `DATA_DIR`: local JSON job records; defaults to `./data`.
+- `DATA_DIR`: filesystem-backed account/auth, chat session, and job records; defaults to `./data`. Compose persists it in the host `./data` directory.
 - `REDIS_URL`: broker and result backend; defaults to local Redis on port 6379.
 - `N_CTX`, `N_THREADS`, `N_GPU_LAYERS`: llama.cpp resource controls. Keep `N_GPU_LAYERS=0` for CPU-only setup.
 - `ALLOW_SIGNUP`: allow account creation; set to `false` after creating the intended accounts if registration should be closed.
@@ -77,11 +108,11 @@ For a complete reference to every setting, its behavior, and release configurati
 - `ALLOWED_ORIGINS`: comma-separated exact origins allowed to make state-changing requests.
 - `GOOGLE_CLIENT_ID`: optional Google OAuth Web client ID. Add the app origin (for local development, `http://localhost:8000`) to its authorized JavaScript origins in Google Cloud Console, set this value, and restart the API. The Google button appears only when configured.
 - `APP_BASE_URL`: public HTTPS URL used in verification and recovery emails. Keep the localhost HTTP default for local development.
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`, `SMTP_STARTTLS`, `SMTP_SSL`: SMTP relay settings. Signup by password is disabled with a clear configuration error until SMTP and an HTTPS public URL are configured; localhost HTTP is allowed for development.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`, `SMTP_STARTTLS`, `SMTP_SSL`: SMTP relay settings. Without SMTP, password accounts are created as verified and email recovery is unavailable. Configure SMTP and an HTTPS public URL to enable verification and recovery links.
 
 Google sign-in uses Google Identity Services. The browser sends Google's ID token to this API; the server verifies its signature, audience, issuer, expiry, verified email, and one-time nonce before issuing its own session cookie. Use the OAuth **Web application** client ID; no client secret belongs in this app. Google-created accounts use the same per-user ownership model. To avoid account takeover, Google does not automatically attach itself to an existing password account by matching email. When `ALLOW_SIGNUP=false`, existing accounts may sign in, but new Google accounts cannot be created.
 
-Password signup now requires a single-use 30-minute email verification link. The UI includes resend verification and forgot-password flows; reset links are also single-use and revoke existing sessions when used. Password login is blocked until email is verified. Email sends are queued on Celery's `mail` queue with retries, so the worker must consume both `celery` and `mail` queues (as in the command above). Existing accounts created before this change are treated as verified to preserve access. Before release, configure an authenticated TLS SMTP relay, set `APP_BASE_URL` to the HTTPS production origin, add that origin to `ALLOWED_ORIGINS`, and set `SESSION_COOKIE_SECURE=true`.
+When SMTP is configured, password signup uses a single-use 30-minute email verification link. The UI also provides resend verification and forgot-password flows; reset links are single-use and revoke existing sessions when used. Without SMTP, new password accounts are immediately verified and signed in, but recovery links are unavailable. Email sends use Celery's `mail` queue with retries, so the worker must consume both `celery` and `mail` queues. Before public deployment, configure an authenticated TLS SMTP relay, set `APP_BASE_URL` to the HTTPS production origin, add that origin to `ALLOWED_ORIGINS`, set `SESSION_COOKIE_SECURE=true`, and close registration with `ALLOW_SIGNUP=false` when account creation is complete.
 
 Model paths are resolved at runtime from the environment. The project does not copy, modify, or upload model files.
 
