@@ -15,6 +15,8 @@ Settings are loaded from the process environment and `.env`. A process environme
 | `N_CTX` | `4096` | llama.cpp context window. Larger values allow more conversation history but use more memory. |
 | `N_THREADS` | `0` | llama.cpp CPU thread count. Zero lets llama.cpp choose a default. |
 | `N_GPU_LAYERS` | `0` | Number of model layers to offload to the available GPU backend. Zero is CPU-only; `-1` requests all supported layers. Apple Silicon requires a Metal-enabled `llama-cpp-python` build for Metal acceleration. |
+| `JOB_INACTIVITY_TIMEOUT_SECONDS` | `600` | Fail and revoke a running inference job if no chunk has been saved within this many seconds. Range: 60–3600. |
+| `JOB_QUEUE_TIMEOUT_SECONDS` | `1800` | Fail a queued inference job that has not started within this many seconds. Range: 60–86400. |
 | `MAX_TOKENS` | `1024` | Default maximum generated token count when a request does not specify `max_tokens`. Request-level limits can override this default. |
 
 The service loads model files lazily when a process first needs inference. The API and each inference worker can each hold their own model copy, so choose worker count based on available memory.
@@ -24,7 +26,7 @@ The service loads model files lazily when a process first needs inference. The A
 | Variable | Default | Capability and use |
 | --- | --- | --- |
 | `DATA_DIR` | `./data` | Local root for account JSON, session transcripts and memories, job JSON, and event journals. Use persistent storage and back it up. The account/session JSON store is for a single host; it is not a distributed database. |
-| `REDIS_URL` | `redis://localhost:6379/0` in code; `redis://localhost:6381/0` in `.env.example` | Celery broker/result backend plus the live token-event stream and `mail` task queue. Compose overrides this with its private `redis:6379` address. Keep Redis private. Use authentication and TLS when traffic crosses a trust boundary. |
+| `REDIS_URL` | `redis://localhost:6379/0` in code; `redis://localhost:6381/0` in `.env.example` | Celery broker/result backend and `mail` task queue. Compose overrides this with its private `redis:6379` address. Live inference SSE events use the shared `DATA_DIR` JSONL journal. Keep Redis private. Use authentication and TLS when traffic crosses a trust boundary. |
 | `API_PORT` | `8000` | Host port published by the supplied Docker Compose file. The container listens on port 8000; when running Uvicorn directly, its `--port` argument controls the listening port. |
 | `API_BIND` | `127.0.0.1` | Host interface used for the published API port. Keep loopback binding for a host-only development setup. |
 | `REDIS_HOST_PORT` | `6381` | Host port published for optional Redis tools. The API and worker use Redis on the private Compose network and do not use this host mapping. |
@@ -35,6 +37,8 @@ The Celery worker must consume both chat and email queues. The documented local 
 ```sh
 celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q celery,mail
 ```
+
+Inference jobs have a 30-minute soft limit and a 31-minute hard limit. The SSE endpoint also detects queued or running jobs that exceed the configured queue or inactivity timeout, marks partial replies as interrupted, and closes the stream so the browser can recover.
 
 ## Accounts, sessions, and browser origins
 

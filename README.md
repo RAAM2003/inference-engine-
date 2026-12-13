@@ -51,7 +51,7 @@ source .venv/bin/activate
 celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q celery,mail
 ```
 
-The UI submits Celery jobs and receives token chunks through `GET /v1/jobs/{job_id}/events`. For low-latency delivery, the worker publishes each chunk to a Redis Stream; the API forwards it to the browser as Server-Sent Events and the worker also appends it to a local JSONL journal under `data/jobs/`. Redis provides replay if the browser connects after generation starts, while JSONL keeps a local record. Chat session transcripts and episodic memories are saved as JSON under `data/sessions/`. Each session is isolated; requests include recent verbatim turns plus recent and keyword-relevant episode notes, while the full transcript remains archived. The finite model context prevents sending an unlimited transcript verbatim on every request. Both `POST /v1/chat/completions` and `POST /v1/jobs` accept an optional `session_id` to use this persistent memory. Without a session ID, callers must send their prior messages in `messages`; the API adds a continuity instruction when earlier turns are present. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
+The UI submits Celery jobs and receives saved session snapshots through `GET /v1/jobs/{job_id}/events`. The worker writes each generated chunk to the session JSON file and a per-job JSONL journal under `data/jobs/`; the API streams the persisted session snapshot over SSE. The journal lets the API replay updates when a browser reconnects after refresh. Chat session transcripts and episodic memories are saved as JSON under `data/sessions/`. Each session is isolated; requests include recent verbatim turns plus recent and keyword-relevant episode notes, while the full transcript remains archived. The finite model context prevents sending an unlimited transcript verbatim on every request. Both `POST /v1/chat/completions` and `POST /v1/jobs` accept an optional `session_id` to use this persistent memory. Without a session ID, callers must send their prior messages in `messages`; the API adds a continuity instruction when earlier turns are present. This decouples the browser/API connection from model execution, but does not make model token generation itself faster. The direct `POST /v1/chat/completions` endpoint also supports OpenAI-style `stream: true` without Celery.
 
 ### Run the API, worker, and Redis in Docker
 
@@ -79,7 +79,7 @@ DATA_DIR=/data
 
 Password signup works without SMTP: the account is marked verified and signed in immediately, like Revolution Agent Space. Configure SMTP (`SMTP_HOST`, `SMTP_FROM_EMAIL`, and related settings) to require email verification and enable password recovery, or configure `GOOGLE_CLIENT_ID` for Google sign-in. Set `ALLOW_SIGNUP=false` after creating permitted local accounts if you want to close registration. The sign-in UI is served at the same API URL. Keep `.env` private. In production, protected API, model, health, and documentation routes require a signed-in session.
 
-Account hashes, session digests, verification/reset tokens, rate limits, chat sessions, and job records are stored under `/data`. The Compose bind mount keeps them at `./data` on the host across container rebuilds and restarts. Passwords use Argon2id hashes and session cookies are stored as digests. Back up `./data` and protect it like account data. Redis carries Celery jobs and short-lived SSE replay events; it is not the durable account or chat store.
+Account hashes, session digests, verification/reset tokens, rate limits, chat sessions, and job records are stored under `/data`. The Compose bind mount keeps them at `./data` on the host across container rebuilds and restarts. Passwords use Argon2id hashes and session cookies are stored as digests. Back up `./data` and protect it like account data. Redis carries Celery jobs; it is not the durable account, chat, or SSE event store.
 
 To let a Revolution container call this API directly, attach that container to the inference network and configure Revolution with the Compose service alias:
 
@@ -142,7 +142,7 @@ Full endpoint schemas, SSE event formats, session behavior, examples, and error 
 - `POST /v1/completions` — OpenAI-compatible text completion.
 - `POST /v1/query` — simple prompt/answer query convenience route.
 - `POST /v1/jobs` — enqueue a chat job; returns a job ID immediately.
-- `GET /v1/jobs/{job_id}/events` — replay and stream queued job chunks from Redis Streams as SSE.
+- `GET /v1/jobs/{job_id}/events` — replay the job's JSONL journal and stream saved session snapshots as SSE.
 - `GET /v1/jobs/{job_id}` — read live queue state and locally persisted JSON record.
 
 Example:

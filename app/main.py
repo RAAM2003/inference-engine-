@@ -2,6 +2,8 @@ import hashlib
 import json
 import logging
 import re
+import time
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,11 +27,13 @@ from app.storage import (
     create_session,
     get_session,
     list_sessions,
+    event_path,
     read_job,
     save_job,
     append_session_assistant,
     append_session_assistant_chunk,
     finish_session_assistant,
+    start_session_assistant,
     adopt_legacy_data,
 )
 from app.tasks import run_chat
@@ -518,6 +522,8 @@ def _sse_chat(request: ChatRequest, messages: list[dict], user_text: str | None,
     response_text = []
     stream_id = str(uuid4())
     try:
+        if request.session_id and user_text is not None:
+            start_session_assistant(request.session_id, user_text, stream_id, request.model, owner_user_id)
         for chunk in stream_chat(request.model, messages, **_options(request)):
             choice = (chunk.get("choices") or [{}])[0]
             delta_text = (choice.get("delta") or {}).get("content")
@@ -588,6 +594,33 @@ def session_detail(session_id: str, request: Request):
         raise HTTPException(400, str(exc)) from exc
     if session is None:
         raise HTTPException(404, "Chat session not found")
+    for episode in session.get("episodes", []):
+        if episode.get("status") != "streaming":
+            continue
+        job_id = episode.get("id")
+        job = read_job(job_id) if job_id else None
+        status = job.get("status") if job else None
+        if status not in {"completed", "failed"} and job_id:
+            try:
+                result = AsyncResult(job_id, app=celery_app)
+                if result.state == "SUCCESS":
+                    status = "completed"
+                    if job and isinstance(result.result, dict):
+                        save_job(job_id, status=status, result=result.result)
+                elif result.state == "FAILURE":
+                    status = "failed"
+                    if job:
+                        save_job(job_id, status=status, error={"type": type(result.result).__name__, "message": str(result.result)})
+            except Exception:
+                logger.debug("Could not reconcile session job %s", job_id, exc_info=True)
+        if status in {"completed", "failed"}:
+            finish_session_assistant(
+                session_id,
+                job_id,
+                request.state.user["id"],
+                status="complete" if status == "completed" else "interrupted",
+            )
+    session = get_session(session_id, request.state.user["id"]) or session
     return session
 
 
@@ -658,8 +691,16 @@ def submit_job(payload: ChatRequest, http_request: Request):
     session_id = payload.session_id
 
     job_id = str(uuid4())
+    if session_id and user_text is not None:
+        start_session_assistant(session_id, user_text, job_id, payload.model, owner_user_id)
     save_job(job_id, status="queued", model=payload.model, session_id=session_id, owner_user_id=owner_user_id, request={"messages": payload.messages, "options": _options(payload)})
-    run_chat.apply_async(args=[payload.model, messages, _options(payload), session_id, user_text, owner_user_id], task_id=job_id)
+    try:
+        run_chat.apply_async(args=[payload.model, messages, _options(payload), session_id, user_text, owner_user_id], task_id=job_id)
+    except Exception as exc:
+        if session_id and user_text is not None:
+            finish_session_assistant(session_id, job_id, owner_user_id, status="interrupted")
+        save_job(job_id, status="failed", error={"type": type(exc).__name__, "message": "Could not queue inference job."})
+        raise HTTPException(503, "The inference worker is unavailable.") from exc
     return {"id": job_id, "object": "inference.job", "status": "queued", "session_id": session_id, "status_url": f"/v1/jobs/{job_id}"}
 
 
@@ -673,29 +714,111 @@ def stream_job_events(job_id: str, request: Request, last_event_id: str | None =
         raise HTTPException(404, "Job not found")
 
     def events():
-        client = Redis.from_url(get_settings().redis_url, decode_responses=True)
-        key = f"inference:events:{job_id}"
-        last_id = last_event_id or "0-0"
+        journal = event_path(job_id)
+        byte_offset = 0
+        sequence = 0
+        try:
+            last_sequence = max(0, int(last_event_id or "0"))
+        except ValueError:
+            last_sequence = 0
+        next_status_check = 0.0
+        last_keepalive = time.monotonic()
+
         while True:
-            batches = client.xread({key: last_id}, count=64, block=1000)
-            if not batches:
-                yield ": keep-alive\n\n"
-                current = read_job(job_id)
-                if current and current.get("status") in {"completed", "failed"}:
-                    yield "data: [DONE]\n\n"
+            complete_lines = []
+            try:
+                with journal.open("rb") as handle:
+                    handle.seek(byte_offset)
+                    pending = handle.read()
+                newline = pending.rfind(b"\n")
+                if newline >= 0:
+                    complete_lines = pending[: newline + 1].splitlines()
+                    byte_offset += newline + 1
+            except FileNotFoundError:
+                pass
+
+            for raw_line in complete_lines:
+                sequence += 1
+                if sequence <= last_sequence:
+                    continue
+                try:
+                    event = json.loads(raw_line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    logger.warning("Skipping malformed event line for job %s", job_id)
+                    continue
+                if event.get("type") == "chunk":
+                    session_id = record.get("session_id")
+                    if session_id:
+                        session = get_session(session_id, record.get("owner_user_id"))
+                        if session is not None:
+                            yield f"id: {sequence}\nevent: session\ndata: {json.dumps(session, ensure_ascii=False)}\n\n"
+                    else:
+                        yield f"id: {sequence}\ndata: {json.dumps(event.get('data', {}), ensure_ascii=False)}\n\n"
+                elif event.get("type") == "error":
+                    yield f"id: {sequence}\nevent: error\ndata: {json.dumps({'error': event.get('data', {})}, ensure_ascii=False)}\n\n"
+                elif event.get("type") == "done":
+                    yield f"id: {sequence}\ndata: [DONE]\n\n"
                     return
-                continue
-            for _, entries in batches:
-                for event_id, fields in entries:
-                    last_id = event_id
-                    event = json.loads(fields["payload"])
-                    if event["type"] == "chunk":
-                        yield f"id: {event_id}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
-                    elif event["type"] == "error":
-                        yield f"id: {event_id}\nevent: error\ndata: {json.dumps({'error': event['data']}, ensure_ascii=False)}\n\n"
-                    elif event["type"] == "done":
-                        yield f"id: {event_id}\ndata: [DONE]\n\n"
-                        return
+
+            now = time.monotonic()
+            current = read_job(job_id)
+            if now >= next_status_check:
+                next_status_check = now + 1.0
+                terminal_from_celery = False
+                try:
+                    result = AsyncResult(job_id, app=celery_app)
+                    if result.state == "SUCCESS" and current and current.get("status") not in {"completed", "failed"}:
+                        value = result.result if isinstance(result.result, dict) else None
+                        current = save_job(job_id, status="completed", result=value)
+                        if record.get("session_id"):
+                            finish_session_assistant(record["session_id"], job_id, record.get("owner_user_id"))
+                        terminal_from_celery = True
+                    elif result.state == "FAILURE" and current and current.get("status") not in {"completed", "failed"}:
+                        error = {"type": type(result.result).__name__, "message": str(result.result)}
+                        current = save_job(job_id, status="failed", error=error)
+                        if record.get("session_id"):
+                            finish_session_assistant(record["session_id"], job_id, record.get("owner_user_id"), status="interrupted")
+                        terminal_from_celery = True
+                except Exception:
+                    logger.debug("Celery status lookup failed for job %s", job_id, exc_info=True)
+
+                if current and current.get("status") in {"running", "queued"} and not terminal_from_celery:
+                    timeout = get_settings().job_inactivity_timeout_seconds
+                    try:
+                        if current["status"] == "running":
+                            try:
+                                activity_time = journal.stat().st_mtime
+                            except FileNotFoundError:
+                                activity_time = datetime.fromisoformat(current["updated_at"].replace("Z", "+00:00")).timestamp()
+                        else:
+                            activity_time = datetime.fromisoformat(current["created_at"].replace("Z", "+00:00")).timestamp()
+                            timeout = get_settings().job_queue_timeout_seconds
+                    except (KeyError, ValueError):
+                        activity_time = time.time()
+                    if time.time() - activity_time > timeout:
+                        try:
+                            celery_app.control.revoke(job_id, terminate=True, signal="SIGTERM")
+                        except Exception:
+                            logger.warning("Could not revoke inactive inference job %s", job_id, exc_info=True)
+                        error = {"type": "InferenceTimeout", "message": "No inference progress was saved before the inactivity timeout."}
+                        current = save_job(job_id, status="failed", error=error)
+                        if record.get("session_id"):
+                            try:
+                                finish_session_assistant(record["session_id"], job_id, record.get("owner_user_id"), status="interrupted")
+                            except Exception:
+                                logger.exception("Could not mark inactive job %s as interrupted", job_id)
+
+            if current and current.get("status") in {"completed", "failed"}:
+                if current["status"] == "failed":
+                    error = current.get("error") or {"type": "InferenceError", "message": "Inference job failed."}
+                    yield f"event: error\ndata: {json.dumps({'error': error}, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            if now - last_keepalive >= 15:
+                yield ": keep-alive\n\n"
+                last_keepalive = now
+            time.sleep(0.25)
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

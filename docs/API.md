@@ -19,7 +19,7 @@ This document describes the HTTP API implemented by the local inference server. 
 
 ## Runtime and model support
 
-The API uses FastAPI and `llama-cpp-python` for synchronous text inference. Celery sends queued chat jobs to Redis. For queued streaming, the worker publishes chunks to a Redis Stream; the API returns them to clients as Server-Sent Events (SSE). The worker also keeps a JSONL event log on disk.
+The API uses FastAPI and `llama-cpp-python` for synchronous text inference. Celery sends queued chat jobs to Redis. For queued streaming, the worker saves each generated chunk to the session JSON file and a per-job JSONL journal. The API tails that journal and sends the current saved session contents to clients as Server-Sent Events (SSE).
 
 | Model ID | Capability | API availability |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ Keys are stored as SHA-256 digests under `DATA_DIR/auth/accounts.json`. They are
 
 ### `GET /health`
 
-Returns Redis reachability, the model directory, and the model registry. The service reports `degraded` when Redis is unavailable; direct synchronous inference may still work, but queued jobs and Redis-backed SSE do not.
+Returns Redis reachability, the model directory, and the model registry. The service reports `degraded` when Redis is unavailable; direct synchronous inference may still work, but queued jobs do not.
 
 Example response:
 
@@ -459,7 +459,7 @@ Returns `404` if the job ID is not present in the local JSON store.
 
 ### `GET /v1/jobs/{job_id}/events`
 
-Opens an SSE connection and replays then streams queued inference chunks from the job’s Redis Stream. Redis-backed event streams expire after 24 hours. The local JSONL event journal under `DATA_DIR/jobs/` is retained separately.
+Opens an SSE connection and replays then streams events from the job’s JSONL journal under `DATA_DIR/jobs/`. For requests with a `session_id`, each chunk event carries the current saved session record as an `event: session` payload; the browser renders that persisted record. Requests without a session ID receive the original chat completion chunk. The journal is shared by the API and worker through `DATA_DIR` and supports reconnecting after a browser refresh. The endpoint detects terminal Celery states and expires jobs that exceed the configured queue or no-progress timeout, emitting an error and `[DONE]` so clients can release busy state.
 
 Example:
 
@@ -471,12 +471,13 @@ Event formats:
 
 | Event | SSE format |
 | --- | --- |
-| Generated chunk | `id: <redis-stream-id>` followed by `data: <ChatCompletionChunk JSON>` |
-| Worker error | `event: error`, an event ID, and `data: {"error":{"type":"...","message":"..."}}` |
-| Completion | `id: <redis-stream-id>` and `data: [DONE]` |
+| Session update | `id: <journal-line-number>`, `event: session`, and `data: <saved session JSON>` |
+| Generated chunk without a session ID | `id: <journal-line-number>` followed by `data: <ChatCompletionChunk JSON>` |
+| Worker error | `event: error` and `data: {"error":{"type":"...","message":"..."}}` |
+| Completion | `data: [DONE]` |
 | Keepalive | SSE comment line `: keep-alive` |
 
-The endpoint accepts the standard `Last-Event-ID` header used by `EventSource` reconnections. A missing job returns `404`; malformed job IDs return `400`.
+The endpoint accepts the standard `Last-Event-ID` header used by `EventSource` reconnections; IDs are JSONL line numbers. A missing job returns `404`; malformed job IDs return `400`.
 
 ## Errors
 
@@ -528,7 +529,7 @@ Settings are read from process environment variables and `.env`. For setup instr
 - Session transcripts and episodic memories: `DATA_DIR/sessions/*.json`, each record includes `owner_user_id`.
 - Job state and result records: `DATA_DIR/jobs/*.json`, each record includes `owner_user_id`.
 - Per-job event journal: `DATA_DIR/jobs/*.jsonl`.
-- Live event transport: Redis Streams with a 24-hour expiration.
+- Live event transport: the per-job JSONL journal under `DATA_DIR/jobs/`.
 - The GUI stores only the active session ID and selected model in browser local storage; account identity comes from the authenticated server session.
 - Model files are read from `MODEL_DIR`; they are not copied by the API.
 - Routes check the authenticated user against session and job ownership before returning data or event streams.

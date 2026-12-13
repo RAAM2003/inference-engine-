@@ -1,8 +1,11 @@
 from app.celery_app import celery_app
 from datetime import datetime, timezone
+import logging
 
 from app.engine import stream_chat
 from app.storage import append_session_assistant_chunk, emit_event, finish_session_assistant, save_job
+
+logger = logging.getLogger(__name__)
 
 
 @celery_app.task(bind=True, name="inference.chat")
@@ -35,17 +38,23 @@ def run_chat(self, model: str, messages: list[dict], options: dict | None = None
         }
         if session_id and user_text is not None:
             finish_session_assistant(session_id, job_id, owner_user_id)
-        emit_event(job_id, {"type": "done"})
         save_job(job_id, status="completed", model=model, result=result)
+        try:
+            emit_event(job_id, {"type": "done"})
+        except Exception:
+            logger.exception("Could not append completion event for job %s", job_id)
         return result
     except Exception as exc:
         if session_id and user_text is not None:
             try:
                 finish_session_assistant(session_id, job_id, owner_user_id, status="interrupted")
             except Exception:
-                pass
+                logger.exception("Could not mark session %s as interrupted", session_id)
         error = {"type": type(exc).__name__, "message": str(exc)}
-        emit_event(job_id, {"type": "error", "data": error})
-        emit_event(job_id, {"type": "done"})
         save_job(job_id, status="failed", model=model, error=error)
+        try:
+            emit_event(job_id, {"type": "error", "data": error})
+            emit_event(job_id, {"type": "done"})
+        except Exception:
+            logger.exception("Could not append failure events for job %s", job_id)
         raise

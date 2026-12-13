@@ -2,21 +2,14 @@ import json
 import os
 import tempfile
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 import re
 
 from app.config import get_settings
-from redis import Redis
 
 _lock = Lock()
-
-
-@lru_cache(maxsize=1)
-def _redis_client() -> Redis:
-    return Redis.from_url(get_settings().redis_url)
 
 
 def _path(job_id: str) -> Path:
@@ -126,6 +119,7 @@ def append_session_assistant_chunk(
     owner_user_id: str | None = None,
 ) -> dict:
     """Persist one generated text chunk in the transcript and episode record."""
+    start_session_assistant(session_id, user_text, job_id, model, owner_user_id)
     session = get_session(session_id, owner_user_id)
     if session is None:
         raise FileNotFoundError(f"Session '{session_id}' was not found")
@@ -133,24 +127,41 @@ def append_session_assistant_chunk(
     episodes = session.setdefault("episodes", [])
     episode = next((item for item in episodes if item.get("id") == job_id), None)
     if episode is None:
-        messages = session.setdefault("messages", [])
-        messages.append({"role": "assistant", "content": ""})
-        episode = {
-            "id": job_id,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "model": model,
-            "user": user_text,
-            "assistant": "",
-            "keywords": [],
-            "status": "streaming",
-            "assistant_message_index": len(messages) - 1,
-        }
-        episodes.append(episode)
+        raise FileNotFoundError(f"Streaming episode '{job_id}' was not initialized")
 
     episode["assistant"] = episode.get("assistant", "") + chunk
     episode["keywords"] = sorted(set(re.findall(r"[\w'-]{3,}", f"{user_text} {episode['assistant']}".lower())))[:80]
     message_index = episode["assistant_message_index"]
     session["messages"][message_index]["content"] += chunk
+    return save_session(session)
+
+
+def start_session_assistant(
+    session_id: str,
+    user_text: str,
+    job_id: str,
+    model: str,
+    owner_user_id: str | None = None,
+) -> dict:
+    """Save an empty streaming assistant turn before generation begins."""
+    session = get_session(session_id, owner_user_id)
+    if session is None:
+        raise FileNotFoundError(f"Session '{session_id}' was not found")
+    episodes = session.setdefault("episodes", [])
+    if any(item.get("id") == job_id for item in episodes):
+        return session
+    messages = session.setdefault("messages", [])
+    messages.append({"role": "assistant", "content": "", "status": "streaming"})
+    episodes.append({
+        "id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "model": model,
+        "user": user_text,
+        "assistant": "",
+        "keywords": sorted(set(re.findall(r"[\w'-]{3,}", user_text.lower())))[:80],
+        "status": "streaming",
+        "assistant_message_index": len(messages) - 1,
+    })
     return save_session(session)
 
 
@@ -162,7 +173,9 @@ def finish_session_assistant(session_id: str, job_id: str, owner_user_id: str | 
     episode = next((item for item in session.get("episodes", []) if item.get("id") == job_id), None)
     if episode is not None:
         episode["status"] = status
-        episode.pop("assistant_message_index", None)
+        message_index = episode.pop("assistant_message_index", None)
+        if message_index is not None:
+            session["messages"][message_index]["status"] = status
         return save_session(session)
     return session
 
@@ -246,13 +259,8 @@ def append_event(job_id: str, event: dict) -> None:
 
 
 def emit_event(job_id: str, event: dict) -> None:
-    """Keep a durable JSONL journal and publish immediately to the Redis event stream."""
+    """Append an event to the durable journal consumed by the SSE endpoint."""
     append_event(job_id, event)
-    key = f"inference:events:{job_id}"
-    with _redis_client().pipeline(transaction=False) as pipe:
-        pipe.xadd(key, {"payload": json.dumps(event, ensure_ascii=False, separators=(",", ":"))}, maxlen=10000, approximate=True)
-        pipe.expire(key, 86400)
-        pipe.execute()
 
 
 def save_job(job_id: str, **fields) -> dict:

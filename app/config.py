@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     n_ctx: int = 4096
     n_threads: int = 0
     n_gpu_layers: int = 0
+    job_inactivity_timeout_seconds: int = Field(default=600, ge=60, le=3600)
+    job_queue_timeout_seconds: int = Field(default=1800, ge=60, le=86400)
     api_port: int = 8000
     max_tokens: int = 1024
     allow_signup: bool = True
