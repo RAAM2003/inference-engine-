@@ -21,6 +21,7 @@ from app.mailer import email_ready
 from app.mail_tasks import send_account_email
 from app.engine import chat, completion, stream_chat
 from app.models import registry, require_chat_model
+from app.prompts import RESPONSE_LENGTH_INSTRUCTION
 from app.storage import (
     append_session_user,
     build_session_context,
@@ -477,25 +478,26 @@ def _options(request) -> dict:
 
 
 def _messages_with_continuity(messages: list[dict]) -> list[dict]:
-    if len(messages) < 2:
-        return messages
-    instruction = (
-        "This request contains earlier turns from this same conversation. They are real chat history. "
-        "If asked what was discussed, answer from those earlier messages. Do not say this is the beginning "
-        "or that nothing happened when prior turns are included."
-    )
-    earlier = messages[:-1][-8:]
-    recap = "\n".join(
-        f"{message.get('role', 'unknown')}: {str(message.get('content', ''))[:400]}"
-        for message in earlier
-        if message.get("role") in {"user", "assistant"}
-    )
-    if recap:
-        instruction += "\n\nRecent prior turns from the transcript:\n" + recap
+    instruction = ""
+    if len(messages) >= 2:
+        instruction = (
+            "This request contains earlier turns from this same conversation. They are real chat history. "
+            "If asked what was discussed, answer from those earlier messages. Do not say this is the beginning "
+            "or that nothing happened when prior turns are included."
+        )
+        earlier = messages[:-1][-8:]
+        recap = "\n".join(
+            f"{message.get('role', 'unknown')}: {str(message.get('content', ''))[:400]}"
+            for message in earlier
+            if message.get("role") in {"user", "assistant"}
+        )
+        if recap:
+            instruction += "\n\nRecent prior turns from the transcript:\n" + recap
+    instruction = f"{instruction}\n\n{RESPONSE_LENGTH_INSTRUCTION}" if instruction else RESPONSE_LENGTH_INSTRUCTION
     normalized = [dict(message) for message in messages]
     if normalized[0].get("role") == "system":
         existing = normalized[0].get("content", "")
-        normalized[0]["content"] = f"{instruction}\n\n{existing}" if existing else instruction
+        normalized[0]["content"] = f"{existing}\n\n{instruction}" if existing else instruction
     else:
         normalized.insert(0, {"role": "system", "content": instruction})
     return normalized
@@ -663,7 +665,8 @@ async def completions(request: CompletionRequest):
 
 @app.post("/v1/query")
 async def query(request: QueryRequest):
-    messages = [{"role": "system", "content": request.system}, {"role": "user", "content": request.query}]
+    system = f"{request.system}\n\n{RESPONSE_LENGTH_INSTRUCTION}"
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": request.query}]
     try:
         result = await run_in_threadpool(chat, request.model, messages, **_options(request))
         return {"model": request.model, "query": request.query, "answer": result["choices"][0]["message"]["content"], "usage": result.get("usage")}

@@ -8,6 +8,7 @@ from uuid import uuid4
 import re
 
 from app.config import get_settings
+from app.prompts import RESPONSE_LENGTH_INSTRUCTION
 
 _lock = Lock()
 
@@ -228,6 +229,7 @@ def build_session_context(session: dict, current_query: str) -> list[dict]:
     )
     if recap:
         system += "\n\nRecent transcript recap (actual prior turns):\n" + recap
+    system += "\n\n" + RESPONSE_LENGTH_INSTRUCTION
     budget_chars = max(2000, (get_settings().n_ctx - 1500) * 2)
     recent_messages = []
     used = 0

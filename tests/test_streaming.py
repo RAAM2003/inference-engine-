@@ -16,7 +16,7 @@ class SessionStreamingTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)
-        settings = SimpleNamespace(data_dir=root / "data", jobs_dir=root / "data" / "jobs")
+        settings = SimpleNamespace(data_dir=root / "data", jobs_dir=root / "data" / "jobs", n_ctx=4096)
         self.settings_patch = patch("app.storage.get_settings", return_value=settings)
         self.settings_patch.start()
         self.addCleanup(self.settings_patch.stop)
@@ -58,6 +58,25 @@ class SessionStreamingTests(unittest.TestCase):
         storage.emit_event("job-3", {"type": "chunk", "data": {"n": 1}})
         events = [json.loads(line) for line in storage.event_path("job-3").read_text().splitlines()]
         self.assertEqual(events, [{"type": "chunk", "data": {"n": 1}}])
+
+    def test_session_context_contains_fixed_response_length_instruction(self):
+        messages = storage.build_session_context({"messages": [], "episodes": []}, "hello")
+        self.assertIn("100 words maximum", messages[0]["content"])
+
+
+class ResponseLengthPromptTests(unittest.TestCase):
+    def test_single_turn_chat_always_gets_word_limit_instruction(self):
+        messages = main._messages_with_continuity([{"role": "user", "content": "Explain this"}])
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("100 words maximum", messages[0]["content"])
+
+    def test_word_limit_is_appended_after_existing_system_prompt(self):
+        messages = main._messages_with_continuity([
+            {"role": "system", "content": "Answer cheerfully."},
+            {"role": "user", "content": "Explain this"},
+        ])
+        self.assertIn("Answer cheerfully.", messages[0]["content"])
+        self.assertTrue(messages[0]["content"].endswith("100 words maximum. Use short, direct wording and include only details needed to answer the user."))
 
 
 class SessionReconciliationTests(unittest.TestCase):
