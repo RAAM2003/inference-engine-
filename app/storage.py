@@ -117,6 +117,56 @@ def append_session_assistant(session_id: str, user_text: str, assistant_text: st
     return save_session(session)
 
 
+def append_session_assistant_chunk(
+    session_id: str,
+    user_text: str,
+    chunk: str,
+    job_id: str,
+    model: str,
+    owner_user_id: str | None = None,
+) -> dict:
+    """Persist one generated text chunk in the transcript and episode record."""
+    session = get_session(session_id, owner_user_id)
+    if session is None:
+        raise FileNotFoundError(f"Session '{session_id}' was not found")
+
+    episodes = session.setdefault("episodes", [])
+    episode = next((item for item in episodes if item.get("id") == job_id), None)
+    if episode is None:
+        messages = session.setdefault("messages", [])
+        messages.append({"role": "assistant", "content": ""})
+        episode = {
+            "id": job_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "model": model,
+            "user": user_text,
+            "assistant": "",
+            "keywords": [],
+            "status": "streaming",
+            "assistant_message_index": len(messages) - 1,
+        }
+        episodes.append(episode)
+
+    episode["assistant"] = episode.get("assistant", "") + chunk
+    episode["keywords"] = sorted(set(re.findall(r"[\w'-]{3,}", f"{user_text} {episode['assistant']}".lower())))[:80]
+    message_index = episode["assistant_message_index"]
+    session["messages"][message_index]["content"] += chunk
+    return save_session(session)
+
+
+def finish_session_assistant(session_id: str, job_id: str, owner_user_id: str | None = None, status: str = "complete") -> dict:
+    """Mark a streamed episode complete or interrupted after generation ends."""
+    session = get_session(session_id, owner_user_id)
+    if session is None:
+        raise FileNotFoundError(f"Session '{session_id}' was not found")
+    episode = next((item for item in session.get("episodes", []) if item.get("id") == job_id), None)
+    if episode is not None:
+        episode["status"] = status
+        episode.pop("assistant_message_index", None)
+        return save_session(session)
+    return session
+
+
 def adopt_legacy_data(owner_user_id: str) -> None:
     """Assign pre-auth local records to the first account created on this installation."""
     settings = get_settings()

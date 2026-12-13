@@ -28,6 +28,8 @@ from app.storage import (
     read_job,
     save_job,
     append_session_assistant,
+    append_session_assistant_chunk,
+    finish_session_assistant,
     adopt_legacy_data,
 )
 from app.tasks import run_chat
@@ -514,17 +516,25 @@ def _request_context(request: ChatRequest, owner_user_id: str) -> tuple[list[dic
 
 def _sse_chat(request: ChatRequest, messages: list[dict], user_text: str | None, owner_user_id: str):
     response_text = []
+    stream_id = str(uuid4())
     try:
         for chunk in stream_chat(request.model, messages, **_options(request)):
             choice = (chunk.get("choices") or [{}])[0]
             delta_text = (choice.get("delta") or {}).get("content")
             if isinstance(delta_text, str):
                 response_text.append(delta_text)
+                if request.session_id and user_text is not None and delta_text:
+                    append_session_assistant_chunk(request.session_id, user_text, delta_text, stream_id, request.model, owner_user_id)
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
         if request.session_id and user_text is not None:
-            append_session_assistant(request.session_id, user_text, "".join(response_text), str(uuid4()), request.model, owner_user_id)
+            finish_session_assistant(request.session_id, stream_id, owner_user_id)
         yield "data: [DONE]\n\n"
     except Exception as exc:
+        if request.session_id and user_text is not None:
+            try:
+                finish_session_assistant(request.session_id, stream_id, owner_user_id, status="interrupted")
+            except Exception:
+                pass
         error = {"error": {"message": str(exc), "type": type(exc).__name__}}
         yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
