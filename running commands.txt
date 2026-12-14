@@ -17,3 +17,4 @@ celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=1 -Q ce
 docker compose up -d
 docker compose ps
 docker compose logs -f api worker
+docker compose up -d redis
